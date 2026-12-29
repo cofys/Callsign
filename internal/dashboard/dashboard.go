@@ -37,9 +37,9 @@ type ServiceStatus struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// Handler serves the embedded dark-mode Web Dashboard, REST API endpoints (/api/services, /api/status),
-// Streamable HTTP MCP endpoint (/mcp), Root CA export (/setup/ca.crt), and Apple iOS/macOS
-// split-DNS + Root CA .mobileconfig generator.
+// Handler serves the embedded dark-mode Web Dashboard, smart /setup onboarding page,
+// REST API endpoints (/api/services, /api/status), Streamable HTTP MCP endpoint (/mcp),
+// Root CA export (/setup/ca.crt), and Apple iOS/macOS split-DNS + Root CA .mobileconfig generator.
 type Handler struct {
 	store       *config.Store
 	lanIP       net.IP
@@ -134,7 +134,7 @@ func (h *Handler) probeAll() {
 	h.statusMu.Unlock()
 }
 
-// ServeHTTP dispatches dashboard UI, MCP (/mcp), and API routes.
+// ServeHTTP dispatches dashboard UI, smart /setup page, MCP (/mcp), and API routes.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/mcp":
@@ -157,6 +157,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleAddService(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/services/") && r.Method == http.MethodDelete:
 		h.handleDeleteService(w, r)
+	case (r.URL.Path == "/setup" || r.URL.Path == "/setup/") && r.Method == http.MethodGet:
+		h.handleSetupHTML(w, r)
 	case r.URL.Path == "/setup/ios.mobileconfig" && r.Method == http.MethodGet:
 		h.handleIOSMobileConfig(w, r)
 	case r.URL.Path == "/setup/ca.crt" && r.Method == http.MethodGet:
@@ -239,12 +241,10 @@ func (h *Handler) isAllowedMutationRequest(r *http.Request) (bool, string) {
 		}
 	}
 
-	// Loopback requests (local CLI via 127.0.0.1:43199 or browser on the host machine) are always trusted.
 	if isLoopbackRemote(r.RemoteAddr) {
 		return true, ""
 	}
 
-	// Non-loopback LAN / Tailscale requests:
 	if expected := h.store.AdminToken(); expected != "" {
 		provided := extractAdminToken(r)
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1 {
@@ -284,6 +284,9 @@ func (h *Handler) handleGetIdentity(w http.ResponseWriter, r *http.Request) {
 		"httpPort":    h.store.HTTPPort(),
 		"httpsPort":   h.store.HTTPSPort(),
 		"httpsActive": httpsActive,
+	}
+	if h.tailscaleIP != nil {
+		payload["tailscaleIp"] = h.tailscaleIP.String()
 	}
 	if secret := h.store.PeerSecret(); secret != "" {
 		payload["peerProof"] = computePeerProof(secret, instanceID, domain, dnsPort)
@@ -352,11 +355,17 @@ func (h *Handler) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	adminTokReq := !isLocal && h.store.AdminToken() != ""
 	canMutate := isLocal || h.store.AllowLANMutations() || h.store.AdminToken() != ""
 
+	tsIP := ""
+	if h.tailscaleIP != nil {
+		tsIP = h.tailscaleIP.String()
+	}
+
 	payload := map[string]any{
 		"instanceId":         h.store.InstanceID(),
 		"domain":             h.store.Domain(),
 		"domains":            h.store.Domains(),
 		"lanIp":              h.lanIP.String(),
+		"tailscaleIp":        tsIP,
 		"httpPort":           h.store.HTTPPort(),
 		"httpsPort":          h.store.HTTPSPort(),
 		"httpsActive":        httpsActive,
@@ -635,7 +644,7 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 		"domain":     domain,
 		"domains":    h.store.Domains(),
 		"instanceId": h.store.InstanceID(),
-		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domain=%s&id=%s", h.lanIP.String(), strings.Join(h.store.Domains(), ","), h.store.InstanceID()),
+		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domains=%s&id=%s", h.lanIP.String(), strings.Join(h.store.Domains(), ","), h.store.InstanceID()),
 	}, "", "  ")
 
 	if fw, err := zw.Create("assets/callsign.json"); err == nil {
@@ -648,10 +657,203 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(buf.Bytes())
 }
 
+func (h *Handler) handleSetupHTML(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(setupHTML))
+}
+
 func (h *Handler) handleIndexHTML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(dashboardHTML))
 }
+
+// Smart OS-detecting onboarding page served at /setup.
+const setupHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Callsign — Connect This Device</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f19;
+      --surface: #111827;
+      --border: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 28px 18px 56px;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card.primary { border-color: var(--accent); }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #082f49;
+      background: var(--accent);
+      padding: 3px 8px;
+      border-radius: 999px;
+      align-self: flex-start;
+    }
+    h2 { font-size: 17px; }
+    p, li { color: var(--muted); font-size: 14px; line-height: 1.55; }
+    ol { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    .btn-primary { background: var(--accent); color: #082f49; border-color: transparent; }
+    .code {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      color: #e2e8f0;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>Connect This Device</h1>
+        <p class="sub" id="meta">Loading network info…</p>
+      </div>
+      <a class="btn" href="/">← Back to Hub</a>
+    </div>
+
+    <div id="recommended-card" class="card primary"></div>
+
+    <div class="card">
+      <h2>Zero-App Option 1: Tailscale (Works Anywhere — Wi-Fi &amp; 5G)</h2>
+      <p>Already use Tailscale? You don't need the Android app or iOS profile — every phone and laptop on your tailnet resolves your custom extensions automatically, even off Wi-Fi.</p>
+      <ol>
+        <li>Open <strong>Tailscale Admin → DNS → Nameservers → Add custom nameserver</strong>.</li>
+        <li>Enter this host's Tailscale IP: <code id="ts-ip">detecting…</code></li>
+        <li>Enable <strong>Restrict to domain</strong> for: <code id="ts-domains">.x</code></li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <h2>Zero-App Option 2: Whole-Home Router DNS</h2>
+      <p>Set your Wi-Fi router's Primary DNS (DHCP) once to <code id="router-ip">192.168.1.x</code> so every phone, laptop, and smart TV on Wi-Fi works automatically with zero apps.</p>
+    </div>
+  </div>
+
+  <script>
+    function esc(s) {
+      return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function detectOS() {
+      const ua = navigator.userAgent || '';
+      if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+      if (/Android/i.test(ua)) return 'android';
+      if (/Macintosh|Mac OS X/i.test(ua)) return 'macos';
+      if (/Windows/i.test(ua)) return 'windows';
+      return 'linux';
+    }
+
+    async function init() {
+      const res = await fetch('/api/status');
+      const d = await res.json();
+      const domains = (d.domains && d.domains.length) ? d.domains : [d.domain];
+      const extList = domains.map(x => '.' + x).join(', ');
+      const deepLink = 'callsign://configure?ip=' + encodeURIComponent(d.lanIp) +
+        '&domains=' + encodeURIComponent(domains.join(',')) +
+        '&id=' + encodeURIComponent(d.instanceId || '');
+
+      document.getElementById('meta').textContent =
+        'LAN IP: ' + d.lanIp + ' · Extensions: ' + extList + (d.httpsActive ? ' · Local HTTPS Active' : '');
+      document.getElementById('router-ip').textContent = d.lanIp;
+      document.getElementById('ts-ip').textContent = d.tailscaleIp || '(install Tailscale on this host to enable)';
+      document.getElementById('ts-domains').textContent = domains.join(', ');
+
+      const os = detectOS();
+      const card = document.getElementById('recommended-card');
+
+      if (os === 'ios' || os === 'macos') {
+        card.innerHTML =
+          '<span class="badge">Recommended for ' + (os === 'ios' ? 'iPhone / iPad' : 'Mac') + '</span>' +
+          '<h2>1-Tap Split-DNS + Local HTTPS Profile</h2>' +
+          '<p>Installs Split-DNS for <strong>' + esc(extList) + '</strong> plus the local HTTPS Root CA in one download.</p>' +
+          '<div class="actions"><a class="btn btn-primary" href="/setup/ios.mobileconfig">Install DNS + HTTPS Profile</a></div>' +
+          '<ol>' +
+            '<li>Tap <strong>Allow</strong>, then open <strong>Settings → General → VPN &amp; Device Management</strong> and tap <strong>Install</strong>.</li>' +
+            '<li>For green-lock HTTPS on iOS: open <strong>Settings → General → About → Certificate Trust Settings</strong> and toggle <strong>Callsign Local Root CA</strong> on.</li>' +
+          '</ol>';
+      } else if (os === 'android') {
+        card.innerHTML =
+          '<span class="badge">Recommended for Android</span>' +
+          '<h2>Callsign Android Split-DNS Companion</h2>' +
+          '<p>Stock Android Chrome ignores .local and custom LAN extensions without a split-DNS helper. Install once, then tap Auto-Configure:</p>' +
+          '<div class="actions">' +
+            '<a class="btn btn-primary" href="/setup/callsign-companion.apk">1. Download Companion APK</a>' +
+            '<a class="btn" href="' + esc(deepLink) + '">2. Auto-Configure App</a>' +
+            (d.hasCA ? '<a class="btn" href="/setup/ca.crt">Optional: HTTPS Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<p style="font-size:12px;">Normal internet traffic never passes through the companion tunnel, and it stays dormant on public Wi-Fi.</p>';
+      } else if (os === 'windows') {
+        card.innerHTML =
+          '<span class="badge">Recommended for Windows</span>' +
+          '<h2>Trust Local HTTPS &amp; Point DNS</h2>' +
+          '<p>Download the Root CA certificate to get green-lock HTTPS in Chrome/Edge, or run <code>callsign setup</code> on this PC:</p>' +
+          '<div class="actions">' +
+            (d.hasCA ? '<a class="btn btn-primary" href="/setup/ca.crt">Download Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<div class="code">irm https://raw.githubusercontent.com/cofys/Callsign/main/install.ps1 | iex</div>';
+      } else {
+        card.innerHTML =
+          '<span class="badge">Recommended for Linux</span>' +
+          '<h2>Trust Local HTTPS &amp; Connect</h2>' +
+          '<p>Download the Root CA certificate or install Callsign directly on this machine:</p>' +
+          '<div class="actions">' +
+            (d.hasCA ? '<a class="btn btn-primary" href="/setup/ca.crt">Download Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<div class="code">curl -fsSL https://raw.githubusercontent.com/cofys/Callsign/main/install.sh | sh</div>';
+      }
+    }
+    init();
+  </script>
+</body>
+</html>`
 
 // Embedded zero-dependency dark-mode HTML/CSS/JS dashboard with offline SVG QR code generator.
 const dashboardHTML = `<!DOCTYPE html>
@@ -833,8 +1035,8 @@ const dashboardHTML = `<!DOCTYPE html>
         <p id="hub-subtitle">Loading LAN telemetry…</p>
       </div>
       <div class="header-actions">
-        <a class="btn" id="ca-download-btn" href="/setup/ca.crt" style="display:none;">Download Root CA (.crt)</a>
-        <a class="btn" href="/setup/ios.mobileconfig">iOS/macOS DNS + HTTPS Profile</a>
+        <a class="btn" href="/setup">Connect Phone / Devices</a>
+        <a class="btn" id="ca-download-btn" href="/setup/ca.crt" style="display:none;">Root CA (.crt)</a>
         <button class="btn-primary" id="add-service-btn" onclick="openAddModal()">+ Add Service</button>
       </div>
     </header>
@@ -849,7 +1051,7 @@ const dashboardHTML = `<!DOCTYPE html>
       </div>
       <div>
         <h2>2. Custom Extensions (<span id="domain-label">.x</span>)</h2>
-        <p>Install the 1-click iOS/macOS profile (includes Split-DNS + Root CA) or point your Wi-Fi DNS to:</p>
+        <p>Open <strong>/setup</strong> on any phone or laptop for 1-tap onboarding, or point your Wi-Fi / Tailscale Split-DNS to:</p>
         <div class="code-box" id="dns-ip-box">192.168.1.x (Port 53)</div>
       </div>
       <div>

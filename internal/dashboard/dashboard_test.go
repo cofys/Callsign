@@ -38,6 +38,24 @@ func TestGenerateMobileConfigXMLWithCA(t *testing.T) {
 	}
 }
 
+func TestSetupOnboardingPageServed(t *testing.T) {
+	store := config.NewStore(filepath.Join(t.TempDir(), "callsign.yaml"))
+	h := NewHandler(store, net.ParseIP("192.168.1.50"))
+	defer h.Close()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://192.168.1.50/setup", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /setup, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Connect This Device", "Tailscale", "/setup/ios.mobileconfig", "/setup/callsign-companion.apk"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/setup page missing %q", want)
+		}
+	}
+}
+
 func TestRootCACertEndpoint(t *testing.T) {
 	store := config.NewStore(filepath.Join(t.TempDir(), "callsign.yaml"))
 	h := NewHandler(store, net.ParseIP("192.168.1.50"))
@@ -69,7 +87,6 @@ func TestLANMutationsLockedByDefaultAndTokenAuth(t *testing.T) {
 
 	body := `{"name":"plex","target":"32400"}`
 
-	// 1. Remote LAN client is refused by default
 	reqLAN := httptest.NewRequest(http.MethodPost, "http://x.local/api/services", strings.NewReader(body))
 	reqLAN.Host = "x.local"
 	reqLAN.RemoteAddr = "192.168.1.77:54321"
@@ -79,7 +96,6 @@ func TestLANMutationsLockedByDefaultAndTokenAuth(t *testing.T) {
 		t.Fatalf("expected 403 for LAN mutation by default, got %d: %s", recLAN.Code, recLAN.Body.String())
 	}
 
-	// 2. Loopback client (CLI or host browser) succeeds by default
 	reqLocal := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:43199/api/services", strings.NewReader(body))
 	reqLocal.Host = "127.0.0.1:43199"
 	reqLocal.RemoteAddr = "127.0.0.1:54322"
@@ -89,7 +105,6 @@ func TestLANMutationsLockedByDefaultAndTokenAuth(t *testing.T) {
 		t.Fatalf("expected 201 for loopback mutation, got %d: %s", recLocal.Code, recLocal.Body.String())
 	}
 
-	// 3. With --admin-token set, LAN client needs matching token
 	store.SetSecurityFlags(false, "super-secret-token", false, "")
 
 	reqBadTok := httptest.NewRequest(http.MethodDelete, "http://x.local/api/services/plex", nil)
