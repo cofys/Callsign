@@ -24,6 +24,7 @@ const (
 	DefaultHTTPPort   = 80
 	DefaultHTTPSPort  = 443
 	DefaultDNSPort    = 53
+	DefaultAdminPort  = 43199
 	DefaultAdminAddr  = "127.0.0.1:43199"
 )
 
@@ -80,39 +81,47 @@ type PeerConfig struct {
 
 // FileConfig is the on-disk YAML representation of callsign.yaml.
 type FileConfig struct {
-	InstanceID string            `yaml:"instance_id,omitempty" json:"instance_id,omitempty"`
-	Domain     string            `yaml:"domain" json:"domain"`
-	Domains    []string          `yaml:"domains,omitempty" json:"domains,omitempty"`
-	HTTPPort   int               `yaml:"http_port" json:"http_port"`
-	HTTPSPort  int               `yaml:"https_port,omitempty" json:"https_port,omitempty"`
-	NoHTTPS    bool              `yaml:"no_https,omitempty" json:"no_https,omitempty"`
-	CADir      string            `yaml:"ca_dir,omitempty" json:"ca_dir,omitempty"`
-	DNSPort    int               `yaml:"dns_port" json:"dns_port"`
-	NoDNS      bool              `yaml:"no_dns,omitempty" json:"no_dns,omitempty"`
-	NoHosts    bool              `yaml:"no_hosts,omitempty" json:"no_hosts,omitempty"`
-	Upstreams  []string          `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
-	Peers      []PeerConfig      `yaml:"peers,omitempty" json:"peers,omitempty"`
-	Services   map[string]string `yaml:"services" json:"services"`
+	InstanceID        string            `yaml:"instance_id,omitempty" json:"instance_id,omitempty"`
+	Domain            string            `yaml:"domain" json:"domain"`
+	Domains           []string          `yaml:"domains,omitempty" json:"domains,omitempty"`
+	HTTPPort          int               `yaml:"http_port" json:"http_port"`
+	HTTPSPort         int               `yaml:"https_port,omitempty" json:"https_port,omitempty"`
+	NoHTTPS           bool              `yaml:"no_https,omitempty" json:"no_https,omitempty"`
+	CADir             string            `yaml:"ca_dir,omitempty" json:"ca_dir,omitempty"`
+	DNSPort           int               `yaml:"dns_port" json:"dns_port"`
+	NoDNS             bool              `yaml:"no_dns,omitempty" json:"no_dns,omitempty"`
+	NoHosts           bool              `yaml:"no_hosts,omitempty" json:"no_hosts,omitempty"`
+	AllowLANMutations bool              `yaml:"allow_lan_mutations,omitempty" json:"allow_lan_mutations,omitempty"`
+	AdminToken        string            `yaml:"admin_token,omitempty" json:"admin_token,omitempty"`
+	NoPeerDiscovery   bool              `yaml:"no_peer_discovery,omitempty" json:"no_peer_discovery,omitempty"`
+	PeerSecret        string            `yaml:"peer_secret,omitempty" json:"peer_secret,omitempty"`
+	Upstreams         []string          `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
+	Peers             []PeerConfig      `yaml:"peers,omitempty" json:"peers,omitempty"`
+	Services          map[string]string `yaml:"services" json:"services"`
 }
 
 // Store holds the thread-safe runtime configuration and active service mappings.
 type Store struct {
-	mu         sync.RWMutex
-	path       string
-	instanceID string
-	domain     string
-	domains    []string
-	httpPort   int
-	httpsPort  int
-	noHTTPS    bool
-	caDir      string
-	dnsPort    int
-	noDNS      bool
-	noHosts    bool
-	upstreams  []string
-	peers      []PeerConfig
-	services   map[string]Service
-	onChange   []func()
+	mu                sync.RWMutex
+	path              string
+	instanceID        string
+	domain            string
+	domains           []string
+	httpPort          int
+	httpsPort         int
+	noHTTPS           bool
+	caDir             string
+	dnsPort           int
+	noDNS             bool
+	noHosts           bool
+	allowLANMutations bool
+	adminToken        string
+	noPeerDiscovery   bool
+	peerSecret        string
+	upstreams         []string
+	peers             []PeerConfig
+	services          map[string]Service
+	onChange          []func()
 }
 
 func generateInstanceID() string {
@@ -236,6 +245,10 @@ func (s *Store) Load() error {
 	}
 	s.noDNS = fc.NoDNS
 	s.noHosts = fc.NoHosts
+	s.allowLANMutations = fc.AllowLANMutations
+	s.adminToken = strings.TrimSpace(fc.AdminToken)
+	s.noPeerDiscovery = fc.NoPeerDiscovery
+	s.peerSecret = strings.TrimSpace(fc.PeerSecret)
 	if len(fc.Upstreams) > 0 {
 		s.upstreams = fc.Upstreams
 	}
@@ -271,19 +284,23 @@ func (s *Store) Save() error {
 		extraDomains = allDomains
 	}
 	fc := FileConfig{
-		InstanceID: s.instanceID,
-		Domain:     s.domain,
-		Domains:    extraDomains,
-		HTTPPort:   s.httpPort,
-		HTTPSPort:  s.httpsPort,
-		NoHTTPS:    s.noHTTPS,
-		CADir:      s.caDir,
-		DNSPort:    s.dnsPort,
-		NoDNS:      s.noDNS,
-		NoHosts:    s.noHosts,
-		Upstreams:  append([]string{}, s.upstreams...),
-		Peers:      append([]PeerConfig{}, s.peers...),
-		Services:   make(map[string]string, len(s.services)),
+		InstanceID:        s.instanceID,
+		Domain:            s.domain,
+		Domains:           extraDomains,
+		HTTPPort:          s.httpPort,
+		HTTPSPort:         s.httpsPort,
+		NoHTTPS:           s.noHTTPS,
+		CADir:             s.caDir,
+		DNSPort:           s.dnsPort,
+		NoDNS:             s.noDNS,
+		NoHosts:           s.noHosts,
+		AllowLANMutations: s.allowLANMutations,
+		AdminToken:        s.adminToken,
+		NoPeerDiscovery:   s.noPeerDiscovery,
+		PeerSecret:        s.peerSecret,
+		Upstreams:         append([]string{}, s.upstreams...),
+		Peers:             append([]PeerConfig{}, s.peers...),
+		Services:          make(map[string]string, len(s.services)),
 	}
 	for k, v := range s.services {
 		fc.Services[k] = v.TargetURL
@@ -304,7 +321,7 @@ func (s *Store) Save() error {
 	}
 
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -354,6 +371,24 @@ func (s *Store) SetHTTPSFlags(httpsPort int, noHTTPS bool, caDir string) {
 	}
 	if strings.TrimSpace(caDir) != "" {
 		s.caDir = strings.TrimSpace(caDir)
+	}
+	s.mu.Unlock()
+}
+
+// SetSecurityFlags overrides LAN mutation and peer-discovery security settings from CLI flags.
+func (s *Store) SetSecurityFlags(allowLANMutations bool, adminToken string, noPeerDiscovery bool, peerSecret string) {
+	s.mu.Lock()
+	if allowLANMutations {
+		s.allowLANMutations = true
+	}
+	if strings.TrimSpace(adminToken) != "" {
+		s.adminToken = strings.TrimSpace(adminToken)
+	}
+	if noPeerDiscovery {
+		s.noPeerDiscovery = true
+	}
+	if strings.TrimSpace(peerSecret) != "" {
+		s.peerSecret = strings.TrimSpace(peerSecret)
 	}
 	s.mu.Unlock()
 }
@@ -429,7 +464,6 @@ func (s *Store) ResolveHost(host string) (Service, bool) {
 		if svc, ok := s.services[sub]; ok {
 			return svc, true
 		}
-		// Match any dotted service whose label matches sub (sorted for determinism)
 		names := make([]string, 0, len(s.services))
 		for k := range s.services {
 			names = append(names, k)
@@ -452,7 +486,6 @@ func (s *Store) ResolveHost(host string) (Service, bool) {
 			if svc, ok := s.services[sub+"."+dom]; ok {
 				return svc, true
 			}
-			// Bare services (Domain == "") are reachable on the primary domain
 			if dom == s.domain {
 				if svc, ok := s.services[sub]; ok && svc.Domain == "" {
 					return svc, true
@@ -549,6 +582,34 @@ func (s *Store) NoHosts() bool {
 	return s.noHosts
 }
 
+// AllowLANMutations returns true if non-loopback LAN clients may mutate services without a token.
+func (s *Store) AllowLANMutations() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.allowLANMutations
+}
+
+// AdminToken returns the configured admin token for remote/LAN dashboard mutations.
+func (s *Store) AdminToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.adminToken
+}
+
+// NoPeerDiscovery returns true if automatic LAN /24 peer scanning is disabled.
+func (s *Store) NoPeerDiscovery() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.noPeerDiscovery
+}
+
+// PeerSecret returns the shared HMAC secret used to authenticate sibling daemons.
+func (s *Store) PeerSecret() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.peerSecret
+}
+
 // Upstreams returns the configured upstream DNS resolvers.
 func (s *Store) Upstreams() []string {
 	s.mu.RLock()
@@ -590,6 +651,20 @@ func ParseServicePair(expr string) (Service, error) {
 	return NewService(parts[0], parts[1])
 }
 
+func isAdminControlTarget(host string, port int) bool {
+	if port != DefaultAdminPort {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || h == "0.0.0.0" || h == "::" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return true
+	}
+	return false
+}
+
 // NewService validates name (bare label like "plex" or dotted "<label>.<ext>" like "api.john")
 // and normalizes target into a full HTTP/HTTPS URL and host:port.
 func NewService(name, target string) (Service, error) {
@@ -608,7 +683,6 @@ func NewService(name, target string) (Service, error) {
 		}
 		explicitDomain = strings.Join(labels[1:], ".")
 		if explicitDomain == "local" {
-			// "plex.local" is equivalent to bare "plex" (mDNS .local is always active)
 			cleanName = labels[0]
 			explicitDomain = ""
 		}
@@ -626,6 +700,9 @@ func NewService(name, target string) (Service, error) {
 		if port < 1 || port > 65535 {
 			return Service{}, fmt.Errorf("port %d out of range (1-65535)", port)
 		}
+		if isAdminControlTarget("127.0.0.1", port) {
+			return Service{}, fmt.Errorf("target 127.0.0.1:%d is reserved for Callsign's local admin socket", port)
+		}
 		hostPort := fmt.Sprintf("127.0.0.1:%d", port)
 		return Service{
 			Name:      cleanName,
@@ -640,6 +717,9 @@ func NewService(name, target string) (Service, error) {
 		port, err := strconv.Atoi(strings.TrimPrefix(rawTarget, ":"))
 		if err != nil || port < 1 || port > 65535 {
 			return Service{}, fmt.Errorf("invalid port shorthand %q", rawTarget)
+		}
+		if isAdminControlTarget("127.0.0.1", port) {
+			return Service{}, fmt.Errorf("target 127.0.0.1:%d is reserved for Callsign's local admin socket", port)
 		}
 		hostPort := fmt.Sprintf("127.0.0.1:%d", port)
 		return Service{
@@ -663,7 +743,6 @@ func NewService(name, target string) (Service, error) {
 
 	host, portStr, err := net.SplitHostPort(parsed.Host)
 	if err != nil {
-		// No explicit port provided; default based on scheme
 		host = parsed.Host
 		if parsed.Scheme == "https" {
 			portStr = "443"
@@ -677,6 +756,9 @@ func NewService(name, target string) (Service, error) {
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum < 1 || portNum > 65535 {
 		return Service{}, fmt.Errorf("invalid target port %q", portStr)
+	}
+	if isAdminControlTarget(host, portNum) {
+		return Service{}, fmt.Errorf("target %s:%d is reserved for Callsign's local admin socket", host, portNum)
 	}
 
 	hostPort := net.JoinHostPort(host, strconv.Itoa(portNum))

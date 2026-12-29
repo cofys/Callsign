@@ -62,7 +62,6 @@ func TestMultiExtensionServicesAndResolution(t *testing.T) {
 	if got, ok := store.ResolveHost("plex.local"); !ok || got.HostPort != "127.0.0.1:32400" {
 		t.Fatalf("ResolveHost(plex.local) = %+v, %v", got, ok)
 	}
-	// Bare service should not match an unrelated extension
 	if _, ok := store.ResolveHost("plex.john"); ok {
 		t.Fatalf("plex.john should not resolve when plex is only on primary domain .x")
 	}
@@ -80,5 +79,25 @@ func TestMultiExtensionServicesAndResolution(t *testing.T) {
 	}
 	if len(reloaded.Domains()) != 3 {
 		t.Fatalf("reloaded Domains() = %v, want 3", reloaded.Domains())
+	}
+}
+
+func TestBlocksAdminSocketSSRFTarget(t *testing.T) {
+	blocked := []string{
+		"admin=43199",
+		"admin=:43199",
+		"admin=127.0.0.1:43199",
+		"admin=http://localhost:43199",
+		"admin=http://[::1]:43199",
+	}
+	for _, expr := range blocked {
+		if _, err := ParseServicePair(expr); err == nil {
+			t.Errorf("ParseServicePair(%q) unexpectedly succeeded; must block admin port 43199", expr)
+		}
+	}
+
+	// Non-loopback host on 43199 is fine
+	if _, err := ParseServicePair("remote=192.168.1.99:43199"); err != nil {
+		t.Errorf("ParseServicePair(remote=192.168.1.99:43199) failed: %v", err)
 	}
 }
