@@ -7,7 +7,12 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -15,6 +20,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -27,18 +33,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * MainActivity: Dummy-proof 1-Button Android UI for the `Callsign` Split-DNS Companion APK.
+ * MainActivity: Zero-touch Android Split-DNS Companion UI (v1.4.0).
  *
- * ZERO-TYPING ONBOARDING:
- * 1. Bundled Config: Reads `assets/callsign.json` if packaged by the `Callsign` daemon.
- * 2. Deep-Link QR Scan: Handles `callsign://configure?ip=192.168.1.159&domain=x&id=cs-...`
- *    so scanning the QR code on the dashboard configures and starts the service automatically.
- * 3. Auto-Discover: Scans the Wi-Fi and adds EVERY Callsign daemon it finds.
- *
- * MULTI-DAEMON: households can run several daemons (one per project/box).
- * The app keeps a list of known daemons; the fields above the list edit one
- * daemon at a time (type an IP + its domains, Enable — or Auto-Discover and
- * every daemon on the network is added at once).
+ * - Reads bundled assets/callsign.json (including multi-extension domains array) on first run.
+ * - Handles callsign://configure?ip=...&domains=x,john&id=... QR/browser deep links.
+ * - Auto-scans Wi-Fi on first launch when no daemons are saved yet, and reads the
+ *   multi-extension `domains` array from /api/identity.
+ * - Detects active Tailscale/VPN tunnels so users know when Tailscale Split-DNS is
+ *   already handling routing without needing Callsign's VPN slot.
  */
 class MainActivity : Activity() {
 
@@ -55,36 +57,36 @@ class MainActivity : Activity() {
     private lateinit var ipInput: EditText
     private lateinit var domainInput: EditText
     private lateinit var statusLabel: TextView
+    private lateinit var debugLabel: TextView
     private lateinit var toggleButton: Button
     private lateinit var discoverButton: Button
     private lateinit var daemonListLayout: LinearLayout
-    private lateinit var debugLabel: TextView
 
     private val scanExecutor = Executors.newCachedThreadPool()
 
     private var isVpnEnabled = false
-
-    /** All known daemons. The IP/domain fields edit one entry at a time. */
     private val daemons = mutableListOf<DaemonEntry>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val firstRun = !prefs.contains(KEY_DAEMONS) && !prefs.contains(KEY_DAEMON_IP)
         loadBundledAssetsIfFirstRun(prefs)
         loadDaemons(prefs)
         isVpnEnabled = prefs.getBoolean(KEY_ENABLED, false)
 
-        // Check if opened via QR code deep-link: callsign://configure?ip=192.168.1.159&domain=x
+        var launchedFromDeepLink = false
         intent?.data?.let { uri ->
             if (uri.scheme == "callsign" && uri.host == "configure") {
                 val ip = uri.getQueryParameter("ip")?.trim()?.takeIf { it.isNotBlank() }
                 if (ip != null) {
-                    val domains = uri.getQueryParameter("domain")
-                        ?.let { DaemonEntry.parseDomains(it) } ?: emptyList()
+                    val rawDomains = uri.getQueryParameter("domains") ?: uri.getQueryParameter("domain") ?: "x"
+                    val domains = DaemonEntry.parseDomains(rawDomains).ifEmpty { listOf("x") }
                     val id = uri.getQueryParameter("id")?.trim() ?: ""
                     upsertDaemon(DaemonEntry(ip, domains, id))
                     persistDaemons(prefs)
+                    launchedFromDeepLink = true
                 }
             }
         }
@@ -95,14 +97,20 @@ class MainActivity : Activity() {
             first?.domains?.joinToString(",") ?: "x"
         )
         renderDaemonList()
+        refreshDebugLabel()
 
-        // If launched from a QR deep-link, automatically prompt/start VPN immediately
-        if (intent?.data?.scheme == "callsign") {
+        if (launchedFromDeepLink) {
             startVpnFlow()
+        } else if (firstRun && daemons.isEmpty()) {
+            discoverDaemons(autoEnableIfFound = false)
         }
     }
 
-    /** Loads the daemon list, migrating the pre-1.2 single-daemon prefs on first run. */
+    override fun onResume() {
+        super.onResume()
+        refreshDebugLabel()
+    }
+
     private fun loadDaemons(prefs: SharedPreferences) {
         daemons.clear()
         daemons.addAll(DaemonEntry.listFromJson(prefs.getString(KEY_DAEMONS, null)))
@@ -118,10 +126,7 @@ class MainActivity : Activity() {
     }
 
     private fun persistDaemons(prefs: SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)) {
-        val editor = prefs.edit()
-            .putString(KEY_DAEMONS, DaemonEntry.listToJson(daemons))
-        // Keep the legacy single-daemon keys pointing at the first entry so a
-        // downgrade or older reader still finds a sane configuration.
+        val editor = prefs.edit().putString(KEY_DAEMONS, DaemonEntry.listToJson(daemons))
         daemons.firstOrNull()?.let { first ->
             editor.putString(KEY_DAEMON_IP, first.ip)
                 .putString(KEY_DOMAIN, first.domains.joinToString(","))
@@ -130,7 +135,6 @@ class MainActivity : Activity() {
         editor.apply()
     }
 
-    /** Adds or replaces a daemon: matched by instance ID when known, else by IP. */
     private fun upsertDaemon(entry: DaemonEntry) {
         val idx = daemons.indexOfFirst {
             (entry.instanceId.isNotEmpty() && it.instanceId == entry.instanceId) || it.ip == entry.ip
@@ -148,27 +152,54 @@ class MainActivity : Activity() {
     }
 
     private fun loadBundledAssetsIfFirstRun(prefs: SharedPreferences) {
-        if (prefs.contains(KEY_DAEMON_IP)) return
+        if (prefs.contains(KEY_DAEMON_IP) || prefs.contains(KEY_DAEMONS)) return
         try {
             val jsonText = assets.open("callsign.json").bufferedReader().use { it.readText() }
             val obj = JSONObject(jsonText)
-            prefs.edit()
-                .putString(KEY_DAEMON_IP, obj.optString("lanIp", "192.168.1.159"))
-                .putString(KEY_DOMAIN, obj.optString("domain", "x"))
-                .putString(KEY_INSTANCE_ID, obj.optString("instanceId", ""))
-                .apply()
+            val ip = obj.optString("lanIp", "").trim()
+            val domains = mutableListOf<String>()
+            val arr = obj.optJSONArray("domains")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val d = arr.optString(i, "").trim().trim('.').lowercase()
+                    if (d.isNotEmpty()) domains.add(d)
+                }
+            }
+            if (domains.isEmpty()) {
+                val single = obj.optString("domain", "x").trim().trim('.').lowercase()
+                if (single.isNotEmpty()) domains.addAll(DaemonEntry.parseDomains(single))
+            }
+            val id = obj.optString("instanceId", "").trim()
+            if (ip.isNotEmpty()) {
+                val entries = listOf(DaemonEntry(ip, domains.distinct().ifEmpty { listOf("x") }, id))
+                prefs.edit()
+                    .putString(KEY_DAEMONS, DaemonEntry.listToJson(entries))
+                    .putString(KEY_DAEMON_IP, ip)
+                    .putString(KEY_DOMAIN, entries.first().domains.joinToString(","))
+                    .putString(KEY_INSTANCE_ID, id)
+                    .apply()
+            }
         } catch (_: Exception) {
-            // No bundled asset override present; defaults apply
+            // Optional bundled config; ignore if absent.
+        }
+    }
+
+    private fun hasOtherActiveVpn(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && !isVpnEnabled
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun buildMinimalistLayout(initialIp: String, initialDomain: String) {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(Color.parseColor("#0B0F19"))
-            val pad = dp(28)
-            setPadding(pad, dp(64), pad, pad)
+            setPadding(dp(24), dp(36), dp(24), dp(24))
         }
 
         val title = TextView(this).apply {
@@ -180,45 +211,33 @@ class MainActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Zero-Config Home Wi-Fi Names (.local & custom domains)"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = if (hasOtherActiveVpn()) {
+                "Another VPN (e.g. Tailscale) is active — configure Split-DNS in Tailscale Admin for zero-app routing."
+            } else {
+                "Zero-touch split-DNS for your home Wi-Fi (Evil-Twin protected)"
+            }
+            setTextColor(Color.parseColor(if (hasOtherActiveVpn()) "#FBBF24" else "#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(6), 0, dp(32))
+            setPadding(0, dp(4), 0, dp(24))
         }
         root.addView(subtitle)
 
-        // Card container
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#111827"))
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E293B"))
             }
-            val pad = dp(20)
-            setPadding(pad, pad, pad, pad)
+            setPadding(dp(20), dp(20), dp(20), dp(20))
         }
-
-        statusLabel = TextView(this).apply {
-            text = if (isVpnEnabled) "● Active on Home Wi-Fi" else "○ Disconnected"
-            setTextColor(
-                if (isVpnEnabled) Color.parseColor("#34D399") else Color.parseColor("#94A3B8")
-            )
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(16))
-        }
-        card.addView(statusLabel)
 
         val ipLabel = TextView(this).apply {
-            text = "Home Server IP Address"
+            text = "Callsign Host LAN IP"
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
         card.addView(ipLabel)
 
-        // IP field + Auto-Discover button on one row: users who don't know the
-        // daemon's IP tap the button and the app scans this Wi-Fi for it.
         val ipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -229,10 +248,7 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.MONOSPACE
         }
-        ipRow.addView(
-            ipInput,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
+        ipRow.addView(ipInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         discoverButton = Button(this).apply {
             text = "Auto-Discover"
             isAllCaps = false
@@ -242,19 +258,17 @@ class MainActivity : Activity() {
                 setColor(Color.parseColor("#1E293B"))
                 cornerRadius = dp(10).toFloat()
             }
-            setOnClickListener { discoverDaemons() }
+            setOnClickListener { discoverDaemons(autoEnableIfFound = false) }
         }
         ipRow.addView(
             discoverButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(8) }
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { leftMargin = dp(8) }
         )
         card.addView(ipRow)
 
         val domainLabel = TextView(this).apply {
-            text = "Custom Domain Ending (without dot; comma-separate for multiple)"
+            text = "Custom Extensions (comma-separated, e.g. x,john,home)"
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(12), 0, 0)
@@ -270,7 +284,6 @@ class MainActivity : Activity() {
         }
         card.addView(domainInput)
 
-        // Known-daemons list: one row per daemon with a Remove button.
         val listLabel = TextView(this).apply {
             text = "Known Daemons"
             setTextColor(Color.parseColor("#CBD5E1"))
@@ -287,85 +300,44 @@ class MainActivity : Activity() {
         toggleButton = Button(this).apply {
             text = if (isVpnEnabled) "Turn Off" else "Enable Home DNS"
             isAllCaps = false
-            setTextColor(Color.parseColor("#0B0F19"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
-            background = GradientDrawable().apply {
-                setColor(
-                    if (isVpnEnabled) Color.parseColor("#F87171") else Color.parseColor("#38BDF8")
-                )
-                cornerRadius = dp(12).toFloat()
-            }
+            setPadding(0, dp(14), 0, dp(14))
             setOnClickListener {
-                if (isVpnEnabled) {
-                    stopVpnFlow()
-                } else {
-                    startVpnFlow()
-                }
+                if (isVpnEnabled) stopVpnFlow() else startVpnFlow()
             }
         }
-
-        val btnParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(48)
-        ).apply {
-            topMargin = dp(20)
-        }
-        card.addView(toggleButton, btnParams)
-
-        root.addView(
-            card,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+        card.addView(
+            toggleButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(20) }
         )
 
-        val safetyNote = TextView(this).apply {
-            text = "Safe Split-DNS: Only active on verified home Wi-Fi. Internet traffic never passes through a VPN tunnel."
-            setTextColor(Color.parseColor("#64748B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(20), dp(12), 0)
+        statusLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(14), 0, 0)
         }
-        root.addView(safetyNote)
+        card.addView(statusLabel)
 
         debugLabel = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#475569"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(14), dp(12), 0)
-            // Tap to refresh the readout after toggling / browsing.
-            setOnClickListener { refreshDebugLabel() }
+            setPadding(0, dp(6), 0, 0)
         }
-        root.addView(debugLabel)
+        card.addView(debugLabel)
 
+        updateUiState(isVpnEnabled)
+        root.addView(card)
         setContentView(root)
     }
 
-    override fun onResume() {
-        super.onResume()
-        refreshDebugLabel()
-    }
-
-    /** Shows the VPN service's state line (tunnel up / down / no daemon verified). */
-    private fun refreshDebugLabel() {
-        if (!::debugLabel.isInitialized) return
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val state = prefs.getString("dbg_state", "—") ?: "—"
-        debugLabel.text = "daemon link: $state"
-    }
-
-    /** Rebuilds the known-daemons rows: "192.168.1.159 — .cofy, .proj   [Remove]". */
     private fun renderDaemonList() {
-        refreshDebugLabel()
         if (!::daemonListLayout.isInitialized) return
         daemonListLayout.removeAllViews()
         if (daemons.isEmpty()) {
             daemonListLayout.addView(TextView(this).apply {
-                text = "None yet — tap Auto-Discover, or type an IP above and Enable."
+                text = "None yet — tap Auto-Discover, scan /setup QR, or enter an IP above."
                 setTextColor(Color.parseColor("#64748B"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setPadding(0, dp(4), 0, 0)
@@ -402,7 +374,6 @@ class MainActivity : Activity() {
                 }
             }
             row.addView(remove)
-            // Tapping a row loads that daemon into the fields for editing.
             row.setOnClickListener {
                 ipInput.setText(entry.ip)
                 domainInput.setText(entry.domains.joinToString(","))
@@ -412,10 +383,8 @@ class MainActivity : Activity() {
     }
 
     private fun enteredDomains(): String =
-        DaemonEntry.parseDomains(domainInput.text.toString())
-            .ifEmpty { listOf("x") }.joinToString(",")
+        DaemonEntry.parseDomains(domainInput.text.toString()).ifEmpty { listOf("x") }.joinToString(",")
 
-    /** The fields describe one daemon: upsert them into the list. */
     private fun upsertFromFields() {
         val ip = ipInput.text.toString().trim().ifEmpty { "192.168.1.159" }
         val domains = DaemonEntry.parseDomains(enteredDomains())
@@ -458,7 +427,6 @@ class MainActivity : Activity() {
             val startIntent = Intent(this, CallsignVpnService::class.java).apply {
                 action = CallsignVpnService.ACTION_START
                 putExtra(CallsignVpnService.EXTRA_DAEMONS_JSON, DaemonEntry.listToJson(daemons))
-                // Legacy single-daemon extras for compatibility.
                 daemons.firstOrNull()?.let { first ->
                     putExtra(CallsignVpnService.EXTRA_DAEMON_IP, first.ip)
                     putExtra(CallsignVpnService.EXTRA_DOMAIN, first.domains.joinToString(","))
@@ -467,33 +435,33 @@ class MainActivity : Activity() {
             }
             startService(startIntent)
             updateUiState(true)
+        } else if (requestCode == VPN_REQUEST_CODE) {
+            updateUiState(false)
         }
     }
 
     private fun updateUiState(enabled: Boolean) {
         isVpnEnabled = enabled
-        statusLabel.text = if (enabled) "● Active on Home Wi-Fi" else "○ Disconnected"
-        statusLabel.setTextColor(
-            if (enabled) Color.parseColor("#34D399") else Color.parseColor("#94A3B8")
-        )
-        toggleButton.text = if (enabled) "Turn Off" else "Enable Home DNS"
-        toggleButton.background = GradientDrawable().apply {
-            setColor(
-                if (enabled) Color.parseColor("#F87171") else Color.parseColor("#38BDF8")
-            )
-            cornerRadius = dp(12).toFloat()
+        val doms = enteredDomains().split(",").joinToString(", .", prefix = ".")
+        if (enabled) {
+            toggleButton.text = "Turn Off"
+            toggleButton.setBackgroundColor(Color.parseColor("#334155"))
+            toggleButton.setTextColor(Color.WHITE)
+            statusLabel.text = "● Active on Home Wi-Fi ($doms & .local)"
+            statusLabel.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            toggleButton.text = "Enable Home DNS"
+            toggleButton.setBackgroundColor(Color.parseColor("#38BDF8"))
+            toggleButton.setTextColor(Color.parseColor("#082F49"))
+            statusLabel.text = "○ Off (dormant until verified on Wi-Fi)"
+            statusLabel.setTextColor(Color.parseColor("#94A3B8"))
         }
+        refreshDebugLabel()
     }
 
-    private data class FoundDaemon(val ip: String, val domain: String, val instanceId: String)
+    private data class FoundDaemon(val ip: String, val domains: List<String>, val instanceId: String)
 
-    /**
-     * Auto-Discover: scans this Wi-Fi's /24 for Callsign daemons by probing
-     * `GET /api/identity` on every host (the same endpoint the VPN service
-     * trusts for identity) and adds EVERY daemon it finds to the list —
-     * households running one daemon per project/box get them all in one tap.
-     */
-    private fun discoverDaemons() {
+    private fun discoverDaemons(autoEnableIfFound: Boolean) {
         discoverButton.isEnabled = false
         statusLabel.text = "◌ Scanning this Wi-Fi for Callsign…"
         statusLabel.setTextColor(Color.parseColor("#94A3B8"))
@@ -503,21 +471,25 @@ class MainActivity : Activity() {
                 discoverButton.isEnabled = true
                 if (found.isNotEmpty()) {
                     for (hit in found) {
-                        upsertDaemon(
-                            DaemonEntry(hit.ip, DaemonEntry.parseDomains(hit.domain), hit.instanceId)
-                        )
+                        upsertDaemon(DaemonEntry(hit.ip, hit.domains, hit.instanceId))
                     }
                     persistDaemons()
                     renderDaemonList()
                     val first = found.first()
                     ipInput.setText(first.ip)
-                    domainInput.setText(daemons.firstOrNull { it.ip == first.ip }?.domains?.joinToString(",") ?: first.domain)
+                    val mergedText = daemons.firstOrNull { it.ip == first.ip }?.domains?.joinToString(",")
+                        ?: first.domains.joinToString(",")
+                    domainInput.setText(mergedText)
+                    val extSummary = first.domains.joinToString(", ") { ".$it" }
                     statusLabel.text = if (found.size == 1) {
-                        "● Found Callsign at ${first.ip} (.${first.domain})"
+                        "● Found Callsign at ${first.ip} ($extSummary)"
                     } else {
                         "● Found ${found.size} Callsign daemons — all added"
                     }
                     statusLabel.setTextColor(Color.parseColor("#34D399"))
+                    if (autoEnableIfFound && !isVpnEnabled) {
+                        startVpnFlow()
+                    }
                 } else {
                     statusLabel.text = "○ No Callsign found on this Wi-Fi — enter an IP manually"
                     statusLabel.setTextColor(Color.parseColor("#F87171"))
@@ -526,7 +498,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Collects every daemon on the subnet (deduped by instance ID, then IP). */
     private fun scanForCallsign(): List<FoundDaemon> {
         val prefix = wifiSubnetPrefix() ?: return emptyList()
         val pool = Executors.newFixedThreadPool(32)
@@ -562,19 +533,28 @@ class MainActivity : Activity() {
             if (conn.responseCode != 200) return null
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
-            val id = json.optString("instanceId", "")
-            val domain = json.optString("domain", "").trim().trim('.').lowercase()
-            if ((id.startsWith("cs-") || id.startsWith("ln-")) && domain.isNotEmpty()) {
-                FoundDaemon(ip, domain, id)
-            } else {
-                null
+            val id = json.optString("instanceId", "").trim()
+            if (!id.startsWith("cs-") && !id.startsWith("ln-")) return null
+
+            val domains = mutableListOf<String>()
+            val arr: JSONArray? = json.optJSONArray("domains")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val d = arr.optString(i, "").trim().trim('.').lowercase()
+                    if (d.isNotEmpty()) domains.add(d)
+                }
             }
+            val primary = json.optString("domain", "").trim().trim('.').lowercase()
+            if (primary.isNotEmpty()) {
+                domains.addAll(DaemonEntry.parseDomains(primary))
+            }
+            val distinct = domains.distinct()
+            if (distinct.isNotEmpty()) FoundDaemon(ip, distinct, id) else null
         } catch (_: Exception) {
             null
         }
     }
 
-    /** "192.168.1." for the phone's current private IPv4 — permission-free via NetworkInterface. */
     private fun wifiSubnetPrefix(): String? {
         return try {
             val candidates = mutableListOf<String>()
@@ -584,7 +564,7 @@ class MainActivity : Activity() {
                 for (addr in Collections.list(iface.inetAddresses)) {
                     if (addr !is Inet4Address || addr.isLoopbackAddress) continue
                     val ip = addr.hostAddress ?: continue
-                    if (ip.startsWith("10.254.254.")) continue // our own VPN anchor/interface
+                    if (ip == "10.254.254.1") continue
                     val isPrivate = ip.startsWith("192.168.") || ip.startsWith("10.") ||
                         ip.matches(Regex("^172\\.(1[6-9]|2\\d|3[01])\\..*"))
                     if (isPrivate) {
@@ -596,6 +576,13 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun refreshDebugLabel() {
+        if (!::debugLabel.isInitialized) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val state = prefs.getString("dbg_state", "—") ?: "—"
+        debugLabel.text = "daemon link: $state"
     }
 
     private fun dp(value: Int): Int {
