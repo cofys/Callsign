@@ -22,6 +22,7 @@ const (
 	DefaultConfigPath = "callsign.yaml"
 	DefaultDomain     = "x"
 	DefaultHTTPPort   = 80
+	DefaultHTTPSPort  = 443
 	DefaultDNSPort    = 53
 	DefaultAdminAddr  = "127.0.0.1:43199"
 )
@@ -83,6 +84,9 @@ type FileConfig struct {
 	Domain     string            `yaml:"domain" json:"domain"`
 	Domains    []string          `yaml:"domains,omitempty" json:"domains,omitempty"`
 	HTTPPort   int               `yaml:"http_port" json:"http_port"`
+	HTTPSPort  int               `yaml:"https_port,omitempty" json:"https_port,omitempty"`
+	NoHTTPS    bool              `yaml:"no_https,omitempty" json:"no_https,omitempty"`
+	CADir      string            `yaml:"ca_dir,omitempty" json:"ca_dir,omitempty"`
 	DNSPort    int               `yaml:"dns_port" json:"dns_port"`
 	NoDNS      bool              `yaml:"no_dns,omitempty" json:"no_dns,omitempty"`
 	NoHosts    bool              `yaml:"no_hosts,omitempty" json:"no_hosts,omitempty"`
@@ -99,6 +103,9 @@ type Store struct {
 	domain     string
 	domains    []string
 	httpPort   int
+	httpsPort  int
+	noHTTPS    bool
+	caDir      string
 	dnsPort    int
 	noDNS      bool
 	noHosts    bool
@@ -127,6 +134,7 @@ func NewStore(path string) *Store {
 		domain:     DefaultDomain,
 		domains:    []string{DefaultDomain},
 		httpPort:   DefaultHTTPPort,
+		httpsPort:  DefaultHTTPSPort,
 		dnsPort:    DefaultDNSPort,
 		upstreams:  []string{"1.1.1.1:53", "8.8.8.8:53"},
 		services:   make(map[string]Service),
@@ -216,6 +224,13 @@ func (s *Store) Load() error {
 	if fc.HTTPPort > 0 {
 		s.httpPort = fc.HTTPPort
 	}
+	if fc.HTTPSPort > 0 {
+		s.httpsPort = fc.HTTPSPort
+	}
+	s.noHTTPS = fc.NoHTTPS
+	if strings.TrimSpace(fc.CADir) != "" {
+		s.caDir = strings.TrimSpace(fc.CADir)
+	}
 	if fc.DNSPort > 0 {
 		s.dnsPort = fc.DNSPort
 	}
@@ -260,6 +275,9 @@ func (s *Store) Save() error {
 		Domain:     s.domain,
 		Domains:    extraDomains,
 		HTTPPort:   s.httpPort,
+		HTTPSPort:  s.httpsPort,
+		NoHTTPS:    s.noHTTPS,
+		CADir:      s.caDir,
 		DNSPort:    s.dnsPort,
 		NoDNS:      s.noDNS,
 		NoHosts:    s.noHosts,
@@ -322,6 +340,21 @@ func (s *Store) SetRuntimeFlags(domain string, httpPort, dnsPort int, noDNS, noH
 	}
 	s.noDNS = noDNS
 	s.noHosts = noHosts
+	s.mu.Unlock()
+}
+
+// SetHTTPSFlags overrides local HTTPS and Auto-CA settings from CLI flags.
+func (s *Store) SetHTTPSFlags(httpsPort int, noHTTPS bool, caDir string) {
+	s.mu.Lock()
+	if httpsPort > 0 {
+		s.httpsPort = httpsPort
+	}
+	if noHTTPS {
+		s.noHTTPS = true
+	}
+	if strings.TrimSpace(caDir) != "" {
+		s.caDir = strings.TrimSpace(caDir)
+	}
 	s.mu.Unlock()
 }
 
@@ -472,6 +505,27 @@ func (s *Store) HTTPPort() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.httpPort
+}
+
+// HTTPSPort returns the configured HTTPS reverse proxy port (default 443).
+func (s *Store) HTTPSPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.httpsPort
+}
+
+// NoHTTPS returns true if the built-in local HTTPS listener is disabled.
+func (s *Store) NoHTTPS() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.noHTTPS
+}
+
+// CADir returns the configured directory for the local Root CA (empty means default).
+func (s *Store) CADir() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.caDir
 }
 
 // DNSPort returns the configured DNS server port.
