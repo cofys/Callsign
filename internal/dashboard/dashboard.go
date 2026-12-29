@@ -3,7 +3,9 @@ package dashboard
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -188,12 +190,33 @@ func (h *Handler) isAllowedDashboardHost(rawHost string) bool {
 	return false
 }
 
-// isAllowedMutationRequest defends against CSRF and DNS-Rebinding attacks from external websites
-// when a user's browser is on the home LAN.
-func (h *Handler) isAllowedMutationRequest(r *http.Request) bool {
+func isLoopbackRemote(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func extractAdminToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Callsign-Token")); tok != "" {
+		return tok
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+// isAllowedMutationRequest enforces CSRF/DNS-rebinding defenses AND restricts
+// non-loopback LAN mutations unless --allow-lan-mutations or a valid --admin-token is provided.
+func (h *Handler) isAllowedMutationRequest(r *http.Request) (bool, string) {
 	secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if secFetch != "" && secFetch != "same-origin" && secFetch != "none" {
-		return false
+		return false, "forbidden cross-origin mutation"
 	}
 
 	host := strings.ToLower(strings.TrimSpace(r.Host))
@@ -201,7 +224,7 @@ func (h *Handler) isAllowedMutationRequest(r *http.Request) bool {
 		host = hName
 	}
 	if !h.isAllowedDashboardHost(host) {
-		return false
+		return false, "forbidden invalid host mutation"
 	}
 
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
@@ -212,11 +235,35 @@ func (h *Handler) isAllowedMutationRequest(r *http.Request) bool {
 			originHost = oName
 		}
 		if originHost != host {
-			return false
+			return false, "forbidden origin mismatch"
 		}
 	}
 
-	return true
+	// Loopback requests (local CLI via 127.0.0.1:43199 or browser on the host machine) are always trusted.
+	if isLoopbackRemote(r.RemoteAddr) {
+		return true, ""
+	}
+
+	// Non-loopback LAN / Tailscale requests:
+	if expected := h.store.AdminToken(); expected != "" {
+		provided := extractAdminToken(r)
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1 {
+			return true, ""
+		}
+		return false, "admin token required for remote/LAN mutations (pass X-Callsign-Token or Authorization: Bearer)"
+	}
+
+	if h.store.AllowLANMutations() {
+		return true, ""
+	}
+
+	return false, "LAN web mutations are disabled by default; use the CLI on the host or start with --admin-token / --allow-lan-mutations"
+}
+
+func computePeerProof(secret, instanceID, domain string, dnsPort int) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d", instanceID, strings.Trim(strings.ToLower(domain), "."), dnsPort)))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (h *Handler) handleGetIdentity(w http.ResponseWriter, r *http.Request) {
@@ -224,15 +271,22 @@ func (h *Handler) handleGetIdentity(w http.ResponseWriter, r *http.Request) {
 	httpsActive := h.httpsActive
 	h.caMu.RUnlock()
 
+	instanceID := h.store.InstanceID()
+	domain := h.store.Domain()
+	dnsPort := h.store.DNSPort()
+
 	payload := map[string]any{
-		"instanceId":  h.store.InstanceID(),
-		"domain":      h.store.Domain(),
+		"instanceId":  instanceID,
+		"domain":      domain,
 		"domains":     h.store.Domains(),
 		"lanIp":       h.lanIP.String(),
-		"dnsPort":     h.store.DNSPort(),
+		"dnsPort":     dnsPort,
 		"httpPort":    h.store.HTTPPort(),
 		"httpsPort":   h.store.HTTPSPort(),
 		"httpsActive": httpsActive,
+	}
+	if secret := h.store.PeerSecret(); secret != "" {
+		payload["peerProof"] = computePeerProof(secret, instanceID, domain, dnsPort)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
@@ -294,25 +348,33 @@ func (h *Handler) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	hasCA := len(h.caCertPEM) > 0
 	h.caMu.RUnlock()
 
+	isLocal := isLoopbackRemote(r.RemoteAddr)
+	adminTokReq := !isLocal && h.store.AdminToken() != ""
+	canMutate := isLocal || h.store.AllowLANMutations() || h.store.AdminToken() != ""
+
 	payload := map[string]any{
-		"instanceId":  h.store.InstanceID(),
-		"domain":      h.store.Domain(),
-		"domains":     h.store.Domains(),
-		"lanIp":       h.lanIP.String(),
-		"httpPort":    h.store.HTTPPort(),
-		"httpsPort":   h.store.HTTPSPort(),
-		"httpsActive": httpsActive,
-		"hasCA":       hasCA,
-		"dnsPort":     h.store.DNSPort(),
-		"services":    h.Snapshot(),
+		"instanceId":         h.store.InstanceID(),
+		"domain":             h.store.Domain(),
+		"domains":            h.store.Domains(),
+		"lanIp":              h.lanIP.String(),
+		"httpPort":           h.store.HTTPPort(),
+		"httpsPort":          h.store.HTTPSPort(),
+		"httpsActive":        httpsActive,
+		"hasCA":              hasCA,
+		"dnsPort":            h.store.DNSPort(),
+		"canMutate":          canMutate,
+		"adminTokenRequired": adminTokReq,
+		"services":           h.Snapshot(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
-	if !h.isAllowedMutationRequest(r) {
-		http.Error(w, `{"error":"forbidden cross-origin or invalid host mutation"}`, http.StatusForbidden)
+	if ok, reason := h.isAllowedMutationRequest(r); !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
 		return
 	}
 
@@ -354,8 +416,10 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request) {
-	if !h.isAllowedMutationRequest(r) {
-		http.Error(w, `{"error":"forbidden cross-origin or invalid host mutation"}`, http.StatusForbidden)
+	if ok, reason := h.isAllowedMutationRequest(r); !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
 		return
 	}
 
@@ -771,7 +835,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <div class="header-actions">
         <a class="btn" id="ca-download-btn" href="/setup/ca.crt" style="display:none;">Download Root CA (.crt)</a>
         <a class="btn" href="/setup/ios.mobileconfig">iOS/macOS DNS + HTTPS Profile</a>
-        <button class="btn-primary" onclick="openAddModal()">+ Add Service</button>
+        <button class="btn-primary" id="add-service-btn" onclick="openAddModal()">+ Add Service</button>
       </div>
     </header>
 
@@ -830,27 +894,44 @@ const dashboardHTML = `<!DOCTYPE html>
   </div>
 
   <script>
+    let adminTokenRequired = false;
     function esc(str) {
       return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    }
+
+    function authHeaders(extra) {
+      const headers = Object.assign({}, extra || {});
+      if (adminTokenRequired) {
+        let tok = sessionStorage.getItem('callsign_admin_token') || '';
+        if (!tok) {
+          tok = window.prompt('Enter Callsign admin token:') || '';
+          if (tok) sessionStorage.setItem('callsign_admin_token', tok);
+        }
+        if (tok) headers['X-Callsign-Token'] = tok;
+      }
+      return headers;
     }
 
     async function loadStatus() {
       const res = await fetch('/api/status');
       const data = await res.json();
+      adminTokenRequired = !!data.adminTokenRequired;
+      const canMutate = !!data.canMutate;
       const domList = (data.domains && data.domains.length ? data.domains : [data.domain]).map(d => '.' + d).join(', ');
       document.getElementById('hub-title').textContent = data.domain + '.local — Callsign Hub';
       document.getElementById('hub-subtitle').textContent =
-        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · Extensions: ' + domList;
+        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · Extensions: ' + domList + (canMutate ? '' : ' · Read-Only on LAN');
       document.getElementById('domain-label').textContent = domList;
       document.getElementById('dns-ip-box').textContent = 'DNS Server: ' + data.lanIp + ' (UDP/TCP ' + data.dnsPort + ')';
       document.getElementById('ca-download-btn').style.display = data.hasCA ? 'inline-flex' : 'none';
+      document.getElementById('add-service-btn').style.display = canMutate ? 'inline-flex' : 'none';
       document.getElementById('https-status-box').textContent = data.httpsActive
         ? 'Active on TCP ' + data.httpsPort + ' (Auto-CA)'
         : 'Disabled (HTTP only)';
 
       const grid = document.getElementById('service-grid');
       if (!data.services || data.services.length === 0) {
-        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Click "+ Add Service" or run <code>callsign add plex=32400</code> or <code>callsign add api.john=8000</code>.</p></div>';
+        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Run <code>callsign add plex=32400</code> or <code>callsign add api.john=8000</code> on the host.</p></div>';
         return;
       }
       document.getElementById('example-local').textContent = data.services[0].httpsLocalUrl || data.services[0].localUrl;
@@ -861,6 +942,9 @@ const dashboardHTML = `<!DOCTYPE html>
         const ext = s.domain ? '.' + s.domain : '.' + data.domain;
         const primaryUrl = s.httpsDomainUrl || s.domainUrl;
         const localUrl = s.httpsLocalUrl || s.localUrl;
+        const rmBtn = canMutate
+          ? '<button data-name="' + esc(s.name) + '" onclick="removeService(this.dataset.name)" style="color:#fca5a5">Remove</button>'
+          : '';
         return '<div class="card">' +
           '<div class="card-top">' +
             '<div><div class="svc-name">' + esc(s.name) + '</div><div class="svc-target">→ ' + esc(s.target) + '</div></div>' +
@@ -872,7 +956,7 @@ const dashboardHTML = `<!DOCTYPE html>
           '</div>' +
           '<div class="card-actions">' +
             '<button data-name="' + esc(s.name) + '" data-url="' + esc(localUrl) + '" onclick="showQR(this.dataset.name, this.dataset.url)">QR Code</button>' +
-            '<button data-name="' + esc(s.name) + '" onclick="removeService(this.dataset.name)" style="color:#fca5a5">Remove</button>' +
+            rmBtn +
           '</div>' +
         '</div>';
       }).join('');
@@ -890,7 +974,7 @@ const dashboardHTML = `<!DOCTYPE html>
       const target = document.getElementById('svc-target').value.trim();
       const res = await fetch('/api/services', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: authHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ name, target })
       });
       if (res.ok) {
@@ -899,13 +983,22 @@ const dashboardHTML = `<!DOCTYPE html>
         closeModals();
         loadStatus();
       } else {
-        const err = await res.json();
+        if (res.status === 403) sessionStorage.removeItem('callsign_admin_token');
+        const err = await res.json().catch(() => ({}));
         alert(err.error || 'Failed to add service');
       }
     }
 
     async function removeService(name) {
-      await fetch('/api/services/' + encodeURIComponent(name), { method: 'DELETE' });
+      const res = await fetch('/api/services/' + encodeURIComponent(name), {
+        method: 'DELETE',
+        headers: authHeaders()
+      });
+      if (!res.ok) {
+        if (res.status === 403) sessionStorage.removeItem('callsign_admin_token');
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'Failed to remove service');
+      }
       loadStatus();
     }
 

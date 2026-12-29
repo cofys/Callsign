@@ -30,38 +30,46 @@ Now `https://plex.x`, `https://ha.x`, `https://api.john`, and `https://blog.home
   * **macOS / Linux / Windows:** Instant `.local` via multi-alias mDNS (UDP 5353, with immediate `AAAA` NODATA so dual-stack clients never stall for 5 seconds) + `/etc/hosts` sync + authoritative DNS on port 53 + `callsign trust` for system-wide HTTPS.
   * **iPhone / iPad / Mac:** 1-click Split-DNS + Root CA `.mobileconfig` profile served at `http://<domain>.local/setup/ios.mobileconfig` covering all active extensions.
   * **Android (Chrome / Pixel / Samsung):** Lightweight open-source [Android Split-DNS Companion](./android) (`VpnService`) that routes only your local extensions to Callsign without touching normal internet traffic.
-* **Built-in 3-Tier TLD Safety Guard:** Blocks HSTS-preloaded TLDs (`.dev`, `.app`, `.page`, etc.), warns on delegated ICANN public TLDs (`.com`, `.org`, `.net`, `.io`, etc.), and green-lights safe private/custom suffixes.
-* **Zero-dependency embedded Web Hub:** Open `http://<domain>.local` to see live TCP health latency, add/remove services, scan QR codes, or download the iOS/Android profiles and Root CA (`.crt`).
-* **Multi-Daemon Peer Discovery:** Running Callsign on multiple machines? Daemons automatically discover sibling peers on the LAN via `/api/identity` and forward queries for each other's custom extensions and `.local` misses.
+* **Safe by Default for Homelabs & Small Teams:**
+  * Web hub mutations are **localhost-only by default** (read-only on LAN); unlock remote edits with `--admin-token <token>` or `--allow-lan-mutations`.
+  * Built-in 3-Tier TLD Safety Guard blocks HSTS-preloaded TLDs (`.dev`, `.app`, `.page`), warns on delegated ICANN TLDs (`.com`, `.org`, `.net`, `.io`), and green-lights private custom suffixes.
+  * Blocks proxying to Callsign's own loopback admin socket (`127.0.0.1:43199`), refuses non-private DNS queries, and supports `--peer-secret` HMAC authentication or `--no-peer-discovery` on shared networks.
 * **Tailscale Split-Horizon DNS & MCP Ready:** Automatically detects Tailscale (`100.64.0.0/10`) for remote access and exposes an optional Model Context Protocol (MCP) server (`callsign mcp` and `/mcp`).
 
 ---
 
 ## Quickstart
 
-### 1. Build from Source (Go 1.22+)
+### 1. Install (One-Liner or Build from Source)
 
 ```bash
+# Linux / macOS (verifies SHA-256 checksum from GitHub Releases):
+curl -fsSL https://raw.githubusercontent.com/cofys/Callsign/main/install.sh | sh
+
+# Or build from source (Go 1.22+):
 go build -o callsign ./cmd/callsign
 ```
 
 On Linux, grant port 80, 443, and 53 binding so you don't need `sudo` every time:
 
 ```bash
-sudo setcap 'cap_net_bind_service=+ep' ./callsign
+sudo setcap 'cap_net_bind_service=+ep' $(which callsign)
 ```
 
 ### 2. Start Serving (HTTP + Local HTTPS)
 
 ```bash
 # Single extension:
-./callsign serve plex=32400 ha=8123 nas=192.168.1.50:8080 --domain x
+callsign serve plex=32400 ha=8123 nas=192.168.1.50:8080 --domain x
 
 # Multiple extensions up front:
-./callsign serve plex=32400 api.john=8000 blog.home=3000 --domain x,john,home
+callsign serve plex=32400 api.john=8000 blog.home=3000 --domain x,john,home
+
+# Small team / shared VLAN mode (token-protected web edits + authenticated peer discovery):
+callsign serve --domain lab --admin-token "my-team-token" --peer-secret "shared-mesh-key"
 
 # HTTP-only mode (if another proxy already owns port 443):
-./callsign serve plex=32400 --domain x --no-https
+callsign serve plex=32400 --domain x --no-https
 ```
 
 ### 3. Trust the Local Root CA Once (for Green-Lock HTTPS)
@@ -156,9 +164,9 @@ docker run -d \
 | Subsystem | Port / Protocol | Responsibility |
 | :--- | :--- | :--- |
 | **Multi-Alias mDNS** (`internal/mdns`) | `UDP 224.0.0.251:5353` | Answers `A` + immediate `AAAA` NODATA for all `<service>.local` and `<domain>.local` names; coexists with `avahi-daemon` and `mDNSResponder` via `SO_REUSEPORT`. |
-| **Authoritative Local DNS** (`internal/dnsserver`) | `UDP/TCP 53` | Resolves all active `*.<ext>` zones, blocks Browser DoH canaries (`use-application-dns.net`, `_dns.resolver.arpa`), forwards sibling peer zones, and enforces a strict private-LAN/Tailscale ACL. |
+| **Authoritative Local DNS** (`internal/dnsserver`) | `UDP/TCP 53` | Resolves all active `*.<ext>` zones, blocks Browser DoH canaries (`use-application-dns.net`, `_dns.resolver.arpa`), forwards authenticated sibling peer zones (`--peer-secret`), and enforces a strict private-LAN/Tailscale ACL. |
 | **Local HTTPS / Auto-CA** (`internal/localtls`) | `TCP 443` | Generates a persistent ECDSA P-256 Root CA, dynamically mints Apple-compliant leaf certs for authorized local domains via SNI, and installs OS trust with `callsign trust`. |
-| **Reverse Proxy & Web Hub** (`internal/proxy`, `internal/dashboard`) | `TCP 80 & 443` | Host-based HTTP/HTTPS/WebSocket reverse proxy with friendly auto-retrying 502 pages, dark-mode dashboard, live TCP health probes, `/setup/ca.crt`, and bundled `.mobileconfig` generator. |
+| **Reverse Proxy & Web Hub** (`internal/proxy`, `internal/dashboard`) | `TCP 80 & 443` | Host-based HTTP/HTTPS/WebSocket reverse proxy with friendly auto-retrying 502 pages, read-only-by-default LAN dashboard (`--admin-token`), live TCP health probes, `/setup/ca.crt`, and bundled `.mobileconfig` generator. |
 | **Hosts Sync** (`internal/hosts`) | `/etc/hosts` | Maintains a clean fenced `# BEGIN CALLSIGN` … `# END CALLSIGN` block for host-local resolution, cleaned up automatically on exit. |
 | **Service Installer** (`internal/service`) | `systemd` / `launchd` / `sc.exe` | One-command background service installation and lifecycle management. |
 | **MCP Server** (`internal/mcp`) | `stdio` & `/mcp` | Read-only by default (`list_services`, `get_topology`, `callsign://topology`); opt-in mutations with `--allow-agent-mutations` and `--agent-token`. |

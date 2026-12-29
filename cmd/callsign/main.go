@@ -83,7 +83,7 @@ func printUsage() {
 	fmt.Println(`Callsign — Create Any Custom Local Domain Extension on Your Network (HTTP + Local HTTPS)
 
 Usage:
-  callsign serve [name=target...] [--domain x[,home,john]] [--http-port 80] [--https-port 443] [--no-https] [--ca-dir <dir>] [--dns-port 53] [--config callsign.yaml] [--no-dns] [--no-hosts] [--allow-agent-mutations] [--agent-token <token>]
+  callsign serve [name=target...] [--domain x[,home,john]] [--http-port 80] [--https-port 443] [--no-https] [--ca-dir <dir>] [--dns-port 53] [--config callsign.yaml] [--no-dns] [--no-hosts] [--allow-lan-mutations] [--admin-token <token>] [--no-peer-discovery] [--peer-secret <secret>] [--allow-agent-mutations] [--agent-token <token>]
   callsign add <name[.ext]=target> [--config callsign.yaml] [--force]
   callsign rm <name[.ext]> [--config callsign.yaml]
   callsign ls [--config callsign.yaml] [--json]
@@ -113,6 +113,10 @@ func runServe(args []string) error {
 	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
 	noDNS := fs.Bool("no-dns", false, "Disable unicast DNS server on port 53")
 	noHosts := fs.Bool("no-hosts", false, "Disable /etc/hosts synchronization")
+	allowLANMutations := fs.Bool("allow-lan-mutations", false, "Allow non-loopback LAN clients to add/remove services from the web hub without a token")
+	adminToken := fs.String("admin-token", "", "Token required for non-loopback LAN web hub mutations (X-Callsign-Token or Bearer)")
+	noPeerDiscovery := fs.Bool("no-peer-discovery", false, "Disable automatic LAN /24 sibling daemon discovery")
+	peerSecret := fs.String("peer-secret", "", "Shared HMAC secret required to authenticate sibling Callsign daemons")
 	forceTLD := fs.Bool("force", false, "Override Red HSTS-preloaded TLD block")
 	allowMutations := fs.Bool("allow-agent-mutations", false, "Allow AI agents to register or remove services")
 	agentToken := fs.String("agent-token", "", "Bearer token required for mutating agent tool calls over /mcp")
@@ -130,6 +134,8 @@ func runServe(args []string) error {
 				a == "--ca-dir" || a == "-ca-dir" ||
 				a == "--dns-port" || a == "-dns-port" ||
 				a == "--config" || a == "-config" ||
+				a == "--admin-token" || a == "-admin-token" ||
+				a == "--peer-secret" || a == "-peer-secret" ||
 				a == "--agent-token" || a == "-agent-token") && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
@@ -151,6 +157,7 @@ func runServe(args []string) error {
 
 	store.SetRuntimeFlags(*domainFlag, *httpPortFlag, *dnsPortFlag, *noDNS, *noHosts)
 	store.SetHTTPSFlags(*httpsPortFlag, *noHTTPS, *caDirFlag)
+	store.SetSecurityFlags(*allowLANMutations, *adminToken, *noPeerDiscovery, *peerSecret)
 
 	for _, expr := range pairs {
 		svc, err := config.ParseServicePair(expr)
@@ -367,10 +374,18 @@ func printStartupBanner(store *config.Store, lanIP net.IP, iface string, mdnsAct
 		extLabels = append(extLabels, "*."+d)
 	}
 
+	mutPolicy := "Localhost only (read-only on LAN)"
+	if store.AdminToken() != "" {
+		mutPolicy = "Token-protected on LAN (--admin-token)"
+	} else if store.AllowLANMutations() {
+		mutPolicy = "Open on LAN (--allow-lan-mutations)"
+	}
+
 	fmt.Println("╭──────────────────────────────────────────────────────────────────────────╮")
 	fmt.Printf("│  Callsign daemon online · LAN IP: %-15s (%s)%*s│\n", lanIP.String(), iface, maxInt(0, 20-len(iface)), "")
 	fmt.Println("╰──────────────────────────────────────────────────────────────────────────╯")
 	fmt.Printf("  Dashboard Hub   : http://%s.local%s  |  http://%s%s\n", domain, portSuffix, domain, portSuffix)
+	fmt.Printf("  Web Mutations   : %s\n", mutPolicy)
 	if httpsActive {
 		fmt.Printf("  Local HTTPS     : TCP %d (Auto-CA active · run `sudo callsign trust` once)\n", store.HTTPSPort())
 	}
