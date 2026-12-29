@@ -225,13 +225,21 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 
-	// 2. Authoritative Local Domain Resolution (*.<domain>. and <domain>. and *.local.):
-	domain := s.store.Domain()
-	domainFQDN := domain + "."
-	domainSuffix := "." + domainFQDN
+	// 2. Authoritative Local Domain Resolution for all active custom extensions and *.local.:
+	domains := s.store.Domains()
+	matchedLocal := strings.HasSuffix(qName, ".local.")
+	if !matchedLocal {
+		for _, d := range domains {
+			fqdn := d + "."
+			if qName == fqdn || strings.HasSuffix(qName, "."+fqdn) {
+				matchedLocal = true
+				break
+			}
+		}
+	}
 
-	if qName == domainFQDN || strings.HasSuffix(qName, domainSuffix) || strings.HasSuffix(qName, ".local.") {
-		s.handleAuthoritativeLocal(w, r, q, qName, domainFQDN, domainSuffix)
+	if matchedLocal {
+		s.handleAuthoritativeLocal(w, r, q, qName, domains)
 		return
 	}
 
@@ -243,39 +251,52 @@ func (s *Server) handleAuthoritativeLocal(
 	w dns.ResponseWriter,
 	r *dns.Msg,
 	q dns.Question,
-	qName, domainFQDN, domainSuffix string,
+	qName string,
+	domains []string,
 ) {
-	domain := strings.TrimSuffix(domainFQDN, ".")
-
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
 	m.RecursionAvailable = true
 
-	// Cryptographic Instance Identity Probe: _callsign.<domain>. or _callsign.local.
-	isIdentityProbe := qName == "_callsign."+domainFQDN || qName == "_callsign.local."
+	primaryDomain := s.store.Domain()
+	bareHost := strings.TrimSuffix(qName, ".")
 
-	isKnown := isIdentityProbe
-	if !isKnown {
-		if qName == domainFQDN || qName == domain+".local." {
-			isKnown = true
-		} else if strings.HasSuffix(qName, domainSuffix) {
-			sub := strings.TrimSuffix(qName, domainSuffix)
-			if _, ok := s.store.Get(sub); ok {
-				isKnown = true
-			}
-		} else if strings.HasSuffix(qName, ".local.") {
-			sub := strings.TrimSuffix(qName, ".local.")
-			if sub == domain {
-				isKnown = true
-			} else if _, ok := s.store.Get(sub); ok {
-				isKnown = true
+	// Cryptographic Instance Identity Probe: _callsign.<domain>. or _callsign.local.
+	isIdentityProbe := qName == "_callsign.local."
+	if !isIdentityProbe {
+		for _, d := range domains {
+			if qName == "_callsign."+d+"." {
+				isIdentityProbe = true
+				break
 			}
 		}
 	}
 
+	isKnown := isIdentityProbe
 	if !isKnown {
-		isKnown = strings.HasSuffix(qName, domainSuffix)
+		// Hub names (<domain>. or <domain>.local.)
+		for _, d := range domains {
+			if qName == d+"." || qName == d+".local." {
+				isKnown = true
+				break
+			}
+		}
+	}
+	if !isKnown {
+		if _, ok := s.store.ResolveHost(bareHost); ok {
+			isKnown = true
+		}
+	}
+	if !isKnown {
+		// Wildcard fallback for any owned custom extension so the HTTP proxy can
+		// show a helpful "No service mapped" page instead of a raw DNS error.
+		for _, d := range domains {
+			if strings.HasSuffix(qName, "."+d+".") {
+				isKnown = true
+				break
+			}
+		}
 	}
 
 	if !isKnown {
@@ -318,7 +339,8 @@ func (s *Server) handleAuthoritativeLocal(
 			Txt: []string{
 				"callsign-daemon=active",
 				"callsign-instance=" + s.store.InstanceID(),
-				"callsign-domain=" + domain,
+				"callsign-domain=" + primaryDomain,
+				"callsign-domains=" + strings.Join(domains, ","),
 			},
 		})
 	default:

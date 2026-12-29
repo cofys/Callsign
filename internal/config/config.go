@@ -29,10 +29,43 @@ const (
 var validNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // Service represents a single named LAN service and its upstream target.
+// Name may be a bare label ("plex") bound to the primary domain, or a dotted
+// hostname ("api.john") bound to its own custom extension ("john").
 type Service struct {
 	Name      string `yaml:"name" json:"name"`
+	Domain    string `yaml:"domain,omitempty" json:"domain,omitempty"`
 	TargetURL string `yaml:"target" json:"target"`
 	HostPort  string `yaml:"-" json:"hostPort"`
+}
+
+// Label returns the leftmost hostname label ("api" for "api.john", "plex" for "plex").
+func (s Service) Label() string {
+	if idx := strings.IndexByte(s.Name, '.'); idx > 0 {
+		return s.Name[:idx]
+	}
+	return s.Name
+}
+
+// EffectiveDomain returns the service's explicit custom extension if set,
+// otherwise the daemon's primary domain.
+func (s Service) EffectiveDomain(primaryDomain string) string {
+	if s.Domain != "" {
+		return s.Domain
+	}
+	return NormalizeDomain(primaryDomain)
+}
+
+// FQDN returns the full custom-extension hostname (e.g. "api.john" or "plex.x").
+func (s Service) FQDN(primaryDomain string) string {
+	if s.Domain != "" {
+		return s.Label() + "." + s.Domain
+	}
+	return s.Name + "." + NormalizeDomain(primaryDomain)
+}
+
+// LocalFQDN returns the mDNS .local hostname (e.g. "api.local" or "plex.local").
+func (s Service) LocalFQDN() string {
+	return s.Label() + ".local"
 }
 
 // PeerConfig is a statically configured sibling Callsign daemon: another
@@ -48,6 +81,7 @@ type PeerConfig struct {
 type FileConfig struct {
 	InstanceID string            `yaml:"instance_id,omitempty" json:"instance_id,omitempty"`
 	Domain     string            `yaml:"domain" json:"domain"`
+	Domains    []string          `yaml:"domains,omitempty" json:"domains,omitempty"`
 	HTTPPort   int               `yaml:"http_port" json:"http_port"`
 	DNSPort    int               `yaml:"dns_port" json:"dns_port"`
 	NoDNS      bool              `yaml:"no_dns,omitempty" json:"no_dns,omitempty"`
@@ -63,6 +97,7 @@ type Store struct {
 	path       string
 	instanceID string
 	domain     string
+	domains    []string
 	httpPort   int
 	dnsPort    int
 	noDNS      bool
@@ -90,6 +125,7 @@ func NewStore(path string) *Store {
 		path:       path,
 		instanceID: generateInstanceID(),
 		domain:     DefaultDomain,
+		domains:    []string{DefaultDomain},
 		httpPort:   DefaultHTTPPort,
 		dnsPort:    DefaultDNSPort,
 		upstreams:  []string{"1.1.1.1:53", "8.8.8.8:53"},
@@ -111,6 +147,39 @@ func (s *Store) notify() {
 	for _, fn := range callbacks {
 		fn()
 	}
+}
+
+func (s *Store) addDomainLocked(d string) {
+	clean := NormalizeDomain(d)
+	for _, existing := range s.domains {
+		if existing == clean {
+			return
+		}
+	}
+	s.domains = append(s.domains, clean)
+}
+
+func (s *Store) domainsLocked() []string {
+	out := make([]string, 0, len(s.domains)+1)
+	seen := make(map[string]bool, len(s.domains)+1)
+	add := func(d string) {
+		clean := strings.Trim(strings.ToLower(strings.TrimSpace(d)), ".")
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	add(s.domain)
+	for _, d := range s.domains {
+		add(d)
+	}
+	for _, svc := range s.services {
+		if svc.Domain != "" {
+			add(svc.Domain)
+		}
+	}
+	return out
 }
 
 // Load reads the YAML configuration from disk if it exists.
@@ -137,6 +206,12 @@ func (s *Store) Load() error {
 	}
 	if fc.Domain != "" {
 		s.domain = NormalizeDomain(fc.Domain)
+		s.domains = []string{s.domain}
+	}
+	for _, d := range fc.Domains {
+		if strings.TrimSpace(d) != "" {
+			s.addDomainLocked(d)
+		}
 	}
 	if fc.HTTPPort > 0 {
 		s.httpPort = fc.HTTPPort
@@ -164,6 +239,9 @@ func (s *Store) Load() error {
 			return fmt.Errorf("invalid service %q in %s: %w", rawName, s.path, err)
 		}
 		s.services[svc.Name] = svc
+		if svc.Domain != "" {
+			s.addDomainLocked(svc.Domain)
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -172,9 +250,15 @@ func (s *Store) Load() error {
 // Save atomically persists the current configuration to callsign.yaml.
 func (s *Store) Save() error {
 	s.mu.RLock()
+	allDomains := s.domainsLocked()
+	var extraDomains []string
+	if len(allDomains) > 1 {
+		extraDomains = allDomains
+	}
 	fc := FileConfig{
 		InstanceID: s.instanceID,
 		Domain:     s.domain,
+		Domains:    extraDomains,
 		HTTPPort:   s.httpPort,
 		DNSPort:    s.dnsPort,
 		NoDNS:      s.noDNS,
@@ -212,10 +296,23 @@ func (s *Store) Save() error {
 }
 
 // SetRuntimeFlags overrides runtime settings from CLI flags.
+// domain accepts a single suffix ("x") or comma-separated list ("x,home,john").
 func (s *Store) SetRuntimeFlags(domain string, httpPort, dnsPort int, noDNS, noHosts bool) {
 	s.mu.Lock()
-	if domain != "" {
-		s.domain = NormalizeDomain(domain)
+	if strings.TrimSpace(domain) != "" {
+		parts := strings.Split(domain, ",")
+		firstSet := false
+		for _, p := range parts {
+			clean := strings.Trim(strings.ToLower(strings.TrimSpace(p)), ".")
+			if clean == "" {
+				continue
+			}
+			if !firstSet {
+				s.domain = clean
+				firstSet = true
+			}
+			s.addDomainLocked(clean)
+		}
 	}
 	if httpPort > 0 {
 		s.httpPort = httpPort
@@ -228,10 +325,27 @@ func (s *Store) SetRuntimeFlags(domain string, httpPort, dnsPort int, noDNS, noH
 	s.mu.Unlock()
 }
 
+// AddDomain registers an additional custom local domain extension on this daemon.
+func (s *Store) AddDomain(domain string) {
+	clean := strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if clean == "" {
+		return
+	}
+	s.mu.Lock()
+	s.addDomainLocked(clean)
+	s.mu.Unlock()
+	s.notify()
+}
+
 // Upsert adds or updates a service mapping and notifies listeners.
+// If the service specifies a custom extension (e.g. "api.john"), that extension
+// is automatically registered as an active domain on the daemon.
 func (s *Store) Upsert(svc Service) {
 	s.mu.Lock()
 	s.services[svc.Name] = svc
+	if svc.Domain != "" {
+		s.addDomainLocked(svc.Domain)
+	}
 	s.mu.Unlock()
 	s.notify()
 }
@@ -251,13 +365,70 @@ func (s *Store) Remove(name string) bool {
 	return ok
 }
 
-// Get finds a service by name.
+// Get finds a service by exact key ("plex" or "api.john").
 func (s *Store) Get(name string) (Service, bool) {
 	clean := strings.ToLower(strings.TrimSpace(name))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	svc, ok := s.services[clean]
 	return svc, ok
+}
+
+// ResolveHost resolves an incoming HTTP Host or DNS name (without trailing dot),
+// such as "plex.x", "api.john", or "plex.local", to its matching Service.
+func (s *Store) ResolveHost(host string) (Service, bool) {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return Service{}, false
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	// 1. Exact key match (covers "api.john" and bare "plex")
+	if svc, ok := s.services[h]; ok {
+		return svc, true
+	}
+
+	// 2. .local mDNS hostname ("plex.local" or "api.local")
+	if strings.HasSuffix(h, ".local") {
+		sub := strings.TrimSuffix(h, ".local")
+		if svc, ok := s.services[sub]; ok {
+			return svc, true
+		}
+		// Match any dotted service whose label matches sub (sorted for determinism)
+		names := make([]string, 0, len(s.services))
+		for k := range s.services {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			svc := s.services[k]
+			if svc.Label() == sub {
+				return svc, true
+			}
+		}
+		return Service{}, false
+	}
+
+	// 3. Active custom domains ("plex.x", "api.john", etc.)
+	for _, dom := range s.domainsLocked() {
+		suffix := "." + dom
+		if strings.HasSuffix(h, suffix) {
+			sub := strings.TrimSuffix(h, suffix)
+			if svc, ok := s.services[sub+"."+dom]; ok {
+				return svc, true
+			}
+			// Bare services (Domain == "") are reachable on the primary domain
+			if dom == s.domain {
+				if svc, ok := s.services[sub]; ok && svc.Domain == "" {
+					return svc, true
+				}
+			}
+		}
+	}
+
+	return Service{}, false
 }
 
 // List returns all registered services sorted alphabetically by name.
@@ -281,11 +452,19 @@ func (s *Store) InstanceID() string {
 	return s.instanceID
 }
 
-// Domain returns the configured local domain suffix (without leading/trailing dots).
+// Domain returns the primary configured local domain suffix (without leading/trailing dots).
 func (s *Store) Domain() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.domain
+}
+
+// Domains returns all active custom local domain extensions owned by this daemon,
+// starting with the primary domain.
+func (s *Store) Domains() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.domainsLocked()
 }
 
 // HTTPPort returns the configured HTTP reverse proxy port.
@@ -347,7 +526,8 @@ func NormalizeDomain(d string) string {
 	return d
 }
 
-// ParseServicePair parses a CLI or API mapping like "hq=3100", "nas=192.168.1.50:8080", or "app=http://10.0.0.5:9000".
+// ParseServicePair parses a CLI or API mapping like "plex=32400", "api.john=8000",
+// "nas=192.168.1.50:8080", or "app=http://10.0.0.5:9000".
 func ParseServicePair(expr string) (Service, error) {
 	parts := strings.SplitN(strings.TrimSpace(expr), "=", 2)
 	if len(parts) != 2 {
@@ -356,10 +536,29 @@ func ParseServicePair(expr string) (Service, error) {
 	return NewService(parts[0], parts[1])
 }
 
-// NewService validates name and normalizes target into a full HTTP/HTTPS URL and host:port.
+// NewService validates name (bare label like "plex" or dotted "<label>.<ext>" like "api.john")
+// and normalizes target into a full HTTP/HTTPS URL and host:port.
 func NewService(name, target string) (Service, error) {
-	cleanName := strings.ToLower(strings.TrimSpace(name))
-	if !validNameRe.MatchString(cleanName) {
+	cleanName := strings.Trim(strings.ToLower(strings.TrimSpace(name)), ".")
+	if cleanName == "" {
+		return Service{}, errors.New("service name cannot be empty")
+	}
+
+	var explicitDomain string
+	if strings.Contains(cleanName, ".") {
+		labels := strings.Split(cleanName, ".")
+		for _, lbl := range labels {
+			if !validNameRe.MatchString(lbl) {
+				return Service{}, fmt.Errorf("invalid service hostname %q (use lowercase alphanumeric labels separated by dots)", name)
+			}
+		}
+		explicitDomain = strings.Join(labels[1:], ".")
+		if explicitDomain == "local" {
+			// "plex.local" is equivalent to bare "plex" (mDNS .local is always active)
+			cleanName = labels[0]
+			explicitDomain = ""
+		}
+	} else if !validNameRe.MatchString(cleanName) {
 		return Service{}, fmt.Errorf("invalid service name %q (use lowercase alphanumeric and hyphens)", name)
 	}
 
@@ -376,6 +575,7 @@ func NewService(name, target string) (Service, error) {
 		hostPort := fmt.Sprintf("127.0.0.1:%d", port)
 		return Service{
 			Name:      cleanName,
+			Domain:    explicitDomain,
 			TargetURL: "http://" + hostPort,
 			HostPort:  hostPort,
 		}, nil
@@ -390,6 +590,7 @@ func NewService(name, target string) (Service, error) {
 		hostPort := fmt.Sprintf("127.0.0.1:%d", port)
 		return Service{
 			Name:      cleanName,
+			Domain:    explicitDomain,
 			TargetURL: "http://" + hostPort,
 			HostPort:  hostPort,
 		}, nil
@@ -429,6 +630,7 @@ func NewService(name, target string) (Service, error) {
 
 	return Service{
 		Name:      cleanName,
+		Domain:    explicitDomain,
 		TargetURL: normalizedURL,
 		HostPort:  hostPort,
 	}, nil

@@ -48,6 +48,22 @@ func (m *Manager) Path() string {
 
 // Sync writes or updates the fenced # BEGIN CALLSIGN ... # END CALLSIGN block in /etc/hosts.
 func (m *Manager) Sync(lanIP net.IP, domain string, serviceNames []string) error {
+	var hostnames []string
+	cleanDomain := strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if cleanDomain != "" {
+		hostnames = append(hostnames, cleanDomain)
+		for _, svc := range serviceNames {
+			cleanSvc := strings.ToLower(strings.TrimSpace(svc))
+			if cleanSvc != "" {
+				hostnames = append(hostnames, fmt.Sprintf("%s.%s", cleanSvc, cleanDomain))
+			}
+		}
+	}
+	return m.SyncHostnames(lanIP, hostnames)
+}
+
+// SyncHostnames writes an explicit deduplicated list of hostnames into the fenced hosts block.
+func (m *Manager) SyncHostnames(lanIP net.IP, hostnames []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -57,7 +73,7 @@ func (m *Manager) Sync(lanIP net.IP, domain string, serviceNames []string) error
 	}
 
 	cleaned := stripFencedBlock(string(content))
-	block := BuildFencedBlock(lanIP.String(), domain, serviceNames)
+	block := BuildFencedBlockHostnames(lanIP.String(), hostnames)
 
 	var updated string
 	if strings.HasSuffix(cleaned, "\n") || cleaned == "" {
@@ -98,6 +114,21 @@ func BuildFencedBlock(ipStr, domain string, serviceNames []string) string {
 				hostnames = append(hostnames, fmt.Sprintf("%s.%s", cleanSvc, cleanDomain))
 			}
 		}
+	}
+	return BuildFencedBlockHostnames(ipStr, hostnames)
+}
+
+// BuildFencedBlockHostnames formats the fenced hosts block for an arbitrary list of hostnames.
+func BuildFencedBlockHostnames(ipStr string, rawHostnames []string) string {
+	seen := make(map[string]bool, len(rawHostnames))
+	hostnames := make([]string, 0, len(rawHostnames))
+	for _, h := range rawHostnames {
+		clean := strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		hostnames = append(hostnames, clean)
 	}
 
 	var b strings.Builder
