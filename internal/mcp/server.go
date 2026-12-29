@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -110,6 +111,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// JSON-RPC notifications (no ID) require no response body per MCP Streamable HTTP spec.
+	if req.ID == nil {
+		w.Header().Set("MCP-Protocol-Version", ProtocolVersion)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
 	// Over HTTP (/mcp), mutation tools require BOTH --allow-agent-mutations AND a configured
 	// non-empty --agent-token matching the request's Authorization: Bearer <token> header.
 	// If no agent token is configured on the server, HTTP mutations are always refused.
@@ -118,7 +126,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
 		if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
 			provided := strings.TrimSpace(auth[7:])
-			tokenAuthorized = provided == s.agentToken
+			tokenAuthorized = subtle.ConstantTimeCompare([]byte(provided), []byte(s.agentToken)) == 1
 		}
 	}
 
@@ -176,12 +184,78 @@ func (s *Server) HandleRequest(req Request, tokenAuthorized bool) Response {
 			},
 		}
 
+	case "resources/read":
+		return s.handleResourceRead(req)
+
 	default:
 		return Response{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &RPCError{Code: -32601, Message: fmt.Sprintf("Method not found: %s", req.Method)},
 		}
+	}
+}
+
+func (s *Server) handleResourceRead(req Request) Response {
+	var params struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+		return Response{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: -32602, Message: "Invalid resource read params: uri is required"},
+		}
+	}
+
+	if params.URI != "callsign://topology" {
+		return Response{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: -32602, Message: fmt.Sprintf("Unknown resource URI: %s", params.URI)},
+		}
+	}
+
+	domain := s.store.Domain()
+	tsIPStr := ""
+	if s.tailscaleIP != nil {
+		tsIPStr = s.tailscaleIP.String()
+	}
+
+	items := make([]map[string]any, 0)
+	for _, svc := range s.store.List() {
+		probe := netutil.ProbeTCP(svc.HostPort, 400*time.Millisecond)
+		items = append(items, map[string]any{
+			"name":      svc.Name,
+			"target":    svc.TargetURL,
+			"hostPort":  svc.HostPort,
+			"localUrl":  fmt.Sprintf("http://%s.local", svc.Name),
+			"domainUrl": fmt.Sprintf("http://%s.%s", svc.Name, domain),
+			"online":    probe.Online,
+			"latencyMs": probe.LatencyMs,
+		})
+	}
+
+	payload, _ := json.MarshalIndent(map[string]any{
+		"instanceId":  s.store.InstanceID(),
+		"domain":      domain,
+		"lanIp":       s.lanIP.String(),
+		"tailscaleIp": tsIPStr,
+		"services":    items,
+	}, "", "  ")
+
+	return Response{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result: map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      "callsign://topology",
+					"mimeType": "application/json",
+					"text":     string(payload),
+				},
+			},
+		},
 	}
 }
 

@@ -23,6 +23,22 @@ func testServer(t *testing.T, dnsPort int) *Server {
 	}
 }
 
+func TestIsValidPeerDomain(t *testing.T) {
+	allowed := []string{"proj", "lab", "x", "a", "home", "john"}
+	for _, dom := range allowed {
+		if !isValidPeerDomain(dom) {
+			t.Errorf("isValidPeerDomain(%q) = false, want true", dom)
+		}
+	}
+
+	rejected := []string{"", "com", "net", "org", "dev", "app", "local", "localhost"}
+	for _, dom := range rejected {
+		if isValidPeerDomain(dom) {
+			t.Errorf("isValidPeerDomain(%q) = true, want false (must not allow hijacking public/reserved TLDs)", dom)
+		}
+	}
+}
+
 func TestPeerForZone(t *testing.T) {
 	s := testServer(t, 53)
 	s.setPeers([]Peer{
@@ -85,8 +101,8 @@ func startStubPeer(t *testing.T) (ip string, port int) {
 
 func TestPeerZoneForwardEndToEnd(t *testing.T) {
 	stubIP, stubPort := startStubPeer(t)
-	s := testServer(t, stubPort)
-	s.setPeers([]Peer{{IP: stubIP, Domain: "proj", InstanceID: "cs-stub"}})
+	s := testServer(t, 53)
+	s.setPeers([]Peer{{IP: stubIP, Domain: "proj", InstanceID: "cs-stub", DNSPort: stubPort}})
 
 	// Zone forwarding: the exact path serveDNS takes for peer zones.
 	peer, ok := s.peerForZone("media.proj.")
