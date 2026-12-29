@@ -9,7 +9,7 @@ func TestValidateCustomExtensions(t *testing.T) {
 	// Single letter extensions (.a, .b, .c, .x, .z) must be TierGreen.
 	greenCases := []string{
 		"a", "b", "c", "d", "e", "x", "z",
-		"hub", "home", "lan", "lab", "box", "homelab", "hq", "mybox",
+		"hub", "home", "lan", "lab", "homelab", "hq", "mybox",
 		"internal", "private", "netlab",
 	}
 
@@ -43,8 +43,11 @@ func TestValidateRealExtensionsBlockedOrWarned(t *testing.T) {
 		}
 	}
 
-	// Real ICANN public extensions must be TierYellow
-	yellowCases := []string{"com", "net", "org", "io", "xyz", "ai", "tech", "cloud", "online", "site"}
+	// Real ICANN public extensions (including newly embedded gTLDs/ccTLDs) must be TierYellow
+	yellowCases := []string{
+		"com", "net", "org", "io", "xyz", "ai", "tech", "cloud", "online", "site",
+		"box", "run", "shop", "bot", "zip", "us", "eu", "uk", "de",
+	}
 	for _, ext := range yellowCases {
 		res := Validate(ext, false)
 		if res.Tier != TierYellow {
