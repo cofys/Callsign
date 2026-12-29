@@ -22,6 +22,7 @@ import (
 // ServiceStatus represents a service combined with its live TCP probe status.
 type ServiceStatus struct {
 	Name      string `json:"name"`
+	Domain    string `json:"domain,omitempty"`
 	Target    string `json:"target"`
 	HostPort  string `json:"hostPort"`
 	LocalURL  string `json:"localUrl"`
@@ -159,8 +160,12 @@ func (h *Handler) isAllowedDashboardHost(rawHost string) bool {
 	if h.tailscaleIP != nil && host == strings.ToLower(h.tailscaleIP.String()) {
 		return true
 	}
-	domain := h.store.Domain()
-	return host == domain || host == domain+".local"
+	for _, d := range h.store.Domains() {
+		if host == d || host == d+".local" {
+			return true
+		}
+	}
+	return false
 }
 
 // isAllowedMutationRequest defends against CSRF and DNS-Rebinding attacks from external websites
@@ -201,6 +206,7 @@ func (h *Handler) handleGetIdentity(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"instanceId": h.store.InstanceID(),
 		"domain":     h.store.Domain(),
+		"domains":    h.store.Domains(),
 		"lanIp":      h.lanIP.String(),
 		"dnsPort":    h.store.DNSPort(),
 		"httpPort":   h.store.HTTPPort(),
@@ -230,10 +236,11 @@ func (h *Handler) Snapshot() []ServiceStatus {
 		}
 		out = append(out, ServiceStatus{
 			Name:      s.Name,
+			Domain:    s.EffectiveDomain(domain),
 			Target:    s.TargetURL,
 			HostPort:  s.HostPort,
-			LocalURL:  fmt.Sprintf("http://%s.local%s", s.Name, portSuffix),
-			DomainURL: fmt.Sprintf("http://%s.%s%s", s.Name, domain, portSuffix),
+			LocalURL:  fmt.Sprintf("http://%s%s", s.LocalFQDN(), portSuffix),
+			DomainURL: fmt.Sprintf("http://%s%s", s.FQDN(domain), portSuffix),
 			Online:    probe.Online,
 			LatencyMs: probe.LatencyMs,
 			Error:     probe.Error,
@@ -247,6 +254,7 @@ func (h *Handler) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"instanceId": h.store.InstanceID(),
 		"domain":     h.store.Domain(),
+		"domains":    h.store.Domains(),
 		"lanIp":      h.lanIP.String(),
 		"httpPort":   h.store.HTTPPort(),
 		"dnsPort":    h.store.DNSPort(),
@@ -325,13 +333,37 @@ func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 // GenerateMobileConfigXML builds a valid Apple Configuration Profile (.mobileconfig)
 // with payload type com.apple.dnsSettings.managed and SupplementalMatchDomains.
 func GenerateMobileConfigXML(domain, lanIP string) string {
-	cleanDomain := strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
-	if cleanDomain == "" {
-		cleanDomain = "lan"
+	return GenerateMobileConfigXMLMulti([]string{domain}, lanIP)
+}
+
+// GenerateMobileConfigXMLMulti builds an Apple Configuration Profile (.mobileconfig)
+// covering all active custom local extensions plus .local in one tap.
+func GenerateMobileConfigXMLMulti(domains []string, lanIP string) string {
+	seen := make(map[string]bool)
+	cleaned := make([]string, 0, len(domains)+1)
+	for _, d := range domains {
+		c := strings.Trim(strings.ToLower(strings.TrimSpace(d)), ".")
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		cleaned = append(cleaned, c)
+	}
+	if len(cleaned) == 0 {
+		cleaned = []string{"lan"}
+	}
+	primary := cleaned[0]
+
+	var matchDomains strings.Builder
+	for _, d := range cleaned {
+		matchDomains.WriteString(fmt.Sprintf("\t\t\t\t\t<string>%s</string>\n", html.EscapeString(d)))
+	}
+	if !seen["local"] {
+		matchDomains.WriteString("\t\t\t\t\t<string>local</string>\n")
 	}
 
-	outerUUID := deterministicUUID("callsign-profile-" + cleanDomain + "-" + lanIP)
-	innerUUID := deterministicUUID("callsign-dns-payload-" + cleanDomain + "-" + lanIP)
+	outerUUID := deterministicUUID("callsign-profile-" + primary + "-" + lanIP)
+	innerUUID := deterministicUUID("callsign-dns-payload-" + primary + "-" + lanIP)
 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -350,9 +382,7 @@ func GenerateMobileConfigXML(domain, lanIP string) string {
 				</array>
 				<key>SupplementalMatchDomains</key>
 				<array>
-					<string>%s</string>
-					<string>local</string>
-				</array>
+%s				</array>
 			</dict>
 			<key>PayloadDescription</key>
 			<string>Routes *.%s local LAN domains to %s</string>
@@ -388,16 +418,16 @@ func GenerateMobileConfigXML(domain, lanIP string) string {
 </plist>
 `,
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		matchDomains.String(),
+		html.EscapeString(primary),
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		html.EscapeString(primary),
+		html.EscapeString(primary),
 		innerUUID,
-		html.EscapeString(cleanDomain),
+		html.EscapeString(primary),
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		html.EscapeString(primary),
+		html.EscapeString(primary),
 		outerUUID,
 	)
 }
@@ -412,7 +442,7 @@ func deterministicUUID(seed string) string {
 
 func (h *Handler) handleIOSMobileConfig(w http.ResponseWriter, r *http.Request) {
 	domain := h.store.Domain()
-	xml := GenerateMobileConfigXML(domain, h.lanIP.String())
+	xml := GenerateMobileConfigXMLMulti(h.store.Domains(), h.lanIP.String())
 	filename := fmt.Sprintf("callsign-%s.mobileconfig", domain)
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
@@ -440,8 +470,9 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 	cfgBytes, _ := json.MarshalIndent(map[string]any{
 		"lanIp":      h.lanIP.String(),
 		"domain":     domain,
+		"domains":    h.store.Domains(),
 		"instanceId": h.store.InstanceID(),
-		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domain=%s&id=%s", h.lanIP.String(), domain, h.store.InstanceID()),
+		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domain=%s&id=%s", h.lanIP.String(), strings.Join(h.store.Domains(), ","), h.store.InstanceID()),
 	}, "", "  ")
 
 	if fw, err := zw.Create("assets/callsign.json"); err == nil {
@@ -650,11 +681,11 @@ const dashboardHTML = `<!DOCTYPE html>
       <div>
         <h2>1. Zero-Config Instant Access (.local)</h2>
         <p>Every phone, tablet, and laptop on this Wi-Fi can open <strong>http://&lt;service&gt;.local</strong> right now via Multicast DNS (UDP 5353) with zero setup.</p>
-        <div class="code-box" id="example-local">http://hq.local</div>
+        <div class="code-box" id="example-local">http://plex.local</div>
       </div>
       <div>
-        <h2>2. Custom Domain Access (<span id="domain-label">.lan</span>)</h2>
-        <p>To resolve custom domains on your iPhone or Mac without touching your router, install the 1-click Split-DNS profile or point your Wi-Fi DNS to:</p>
+        <h2>2. Custom Extensions (<span id="domain-label">.x</span>)</h2>
+        <p>To resolve your custom extensions on iPhone or Mac without touching your router, install the 1-click Split-DNS profile or point your Wi-Fi DNS to:</p>
         <div class="code-box" id="dns-ip-box">192.168.1.x (Port 53)</div>
       </div>
     </section>
@@ -663,19 +694,19 @@ const dashboardHTML = `<!DOCTYPE html>
   <!-- Add Service Modal -->
   <div id="add-modal" class="modal-backdrop">
     <div class="modal">
-      <h3>Add LAN Service</h3>
+      <h3>Add Local Domain</h3>
       <form onsubmit="submitService(event)">
         <div class="field">
-          <label>Service Name (e.g. hq, plex, nas)</label>
-          <input id="svc-name" required placeholder="hq" />
+          <label>Name or Custom Domain (e.g. plex, api.john, blog.home)</label>
+          <input id="svc-name" required placeholder="plex or api.john" />
         </div>
         <div class="field">
-          <label>Target Port or Host:Port (e.g. 3100 or 192.168.1.50:8080)</label>
-          <input id="svc-target" required placeholder="3100" />
+          <label>Target Port or Host:Port (e.g. 32400 or 192.168.1.50:8080)</label>
+          <input id="svc-target" required placeholder="32400" />
         </div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;">
           <button type="button" onclick="closeModals()">Cancel</button>
-          <button type="submit" class="btn-primary">Save & Announce</button>
+          <button type="submit" class="btn-primary">Save &amp; Announce</button>
         </div>
       </form>
     </div>
@@ -697,15 +728,16 @@ const dashboardHTML = `<!DOCTYPE html>
     async function loadStatus() {
       const res = await fetch('/api/status');
       const data = await res.json();
-      document.getElementById('hub-title').textContent = data.domain + '.local — LAN Hub';
+      const domList = (data.domains && data.domains.length ? data.domains : [data.domain]).map(d => '.' + d).join(', ');
+      document.getElementById('hub-title').textContent = data.domain + '.local — Callsign Hub';
       document.getElementById('hub-subtitle').textContent =
-        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · DNS: .' + data.domain;
-      document.getElementById('domain-label').textContent = '.' + data.domain;
+        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · Extensions: ' + domList;
+      document.getElementById('domain-label').textContent = domList;
       document.getElementById('dns-ip-box').textContent = 'DNS Server: ' + data.lanIp + ' (UDP/TCP ' + data.dnsPort + ')';
 
       const grid = document.getElementById('service-grid');
       if (!data.services || data.services.length === 0) {
-        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Click "+ Add Service" or run <code>callsign add plex=32400</code>.</p></div>';
+        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Click "+ Add Service" or run <code>callsign add plex=32400</code> or <code>callsign add api.john=8000</code>.</p></div>';
         return;
       }
       document.getElementById('example-local').textContent = data.services[0].localUrl;
@@ -713,6 +745,7 @@ const dashboardHTML = `<!DOCTYPE html>
         const badge = s.online
           ? '<span class="status" style="color:var(--green)"><span class="dot online"></span>Online · ' + s.latencyMs + 'ms</span>'
           : '<span class="status" style="color:var(--red)"><span class="dot offline"></span>Offline</span>';
+        const ext = s.domain ? '.' + s.domain : '.' + data.domain;
         return '<div class="card">' +
           '<div class="card-top">' +
             '<div><div class="svc-name">' + s.name + '</div><div class="svc-target">→ ' + s.target + '</div></div>' +
@@ -720,7 +753,7 @@ const dashboardHTML = `<!DOCTYPE html>
           '</div>' +
           '<div class="links">' +
             '<div class="link-row"><a href="' + s.localUrl + '" target="_blank">' + s.localUrl + '</a><span class="tag">mDNS</span></div>' +
-            '<div class="link-row"><a href="' + s.domainUrl + '" target="_blank">' + s.domainUrl + '</a><span class="tag">.' + data.domain + '</span></div>' +
+            '<div class="link-row"><a href="' + s.domainUrl + '" target="_blank">' + s.domainUrl + '</a><span class="tag">' + ext + '</span></div>' +
           '</div>' +
           '<div class="card-actions">' +
             '<button onclick="showQR(\'' + s.name + '\', \'' + s.localUrl + '\')">QR Code</button>' +
@@ -761,9 +794,8 @@ const dashboardHTML = `<!DOCTYPE html>
       loadStatus();
     }
 
-    // Compact offline deterministic QR matrix SVG renderer
     function showQR(name, url) {
-      document.getElementById('qr-title').textContent = name + '.local — Mobile Access';
+      document.getElementById('qr-title').textContent = name + ' — Mobile Access';
       document.getElementById('qr-url').textContent = url;
       document.getElementById('qr-container').innerHTML = renderOfflineQR(url);
       document.getElementById('qr-modal').classList.add('open');
