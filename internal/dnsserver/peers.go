@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/cofys/callsign/internal/tld"
 )
 
 // Peer is a sibling Callsign daemon on the LAN that owns a different custom
@@ -32,6 +34,7 @@ type Peer struct {
 	IP         string
 	Domain     string // without dots, e.g. "proj"
 	InstanceID string // "" for statically configured peers
+	DNSPort    int    // 0 means use this daemon's configured DNSPort
 }
 
 const (
@@ -39,6 +42,18 @@ const (
 	peerProbeTimeout      = 700 * time.Millisecond
 	peerMissTimeout       = 500 * time.Millisecond
 )
+
+// isValidPeerDomain verifies that an auto-discovered peer's claimed domain is a
+// safe private custom suffix (TierGreen) so a rogue host on the LAN cannot
+// hijack public ICANN TLDs (.com, .org) or HSTS/reserved suffixes (.dev, .local).
+func isValidPeerDomain(domain string) bool {
+	clean := strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if clean == "" {
+		return false
+	}
+	res := tld.Validate(clean, false)
+	return res.Tier == tld.TierGreen && !res.Blocked
+}
 
 // peerSnapshot returns the current peer table (discovered + static).
 func (s *Server) peerSnapshot() []Peer {
@@ -79,7 +94,11 @@ func (s *Server) isPeerIP(ip net.IP) bool {
 
 // exchangePeer sends r to the peer's DNS port and returns its response.
 func (s *Server) exchangePeer(r *dns.Msg, peer Peer, client *dns.Client) (*dns.Msg, error) {
-	target := net.JoinHostPort(peer.IP, fmt.Sprintf("%d", s.store.DNSPort()))
+	port := peer.DNSPort
+	if port <= 0 {
+		port = s.store.DNSPort()
+	}
+	target := net.JoinHostPort(peer.IP, fmt.Sprintf("%d", port))
 	resp, _, err := client.Exchange(r, target)
 	if err == nil && resp != nil && resp.Truncated {
 		resp, _, err = s.dnsClientTC.Exchange(r, target)
@@ -157,6 +176,7 @@ func (s *Server) refreshPeers() {
 type identityResponse struct {
 	InstanceID string `json:"instanceId"`
 	Domain     string `json:"domain"`
+	DNSPort    int    `json:"dnsPort"`
 }
 
 // scanForPeers probes every host on the daemon's LAN /24 for
@@ -214,8 +234,16 @@ func (s *Server) scanForPeers() []Peer {
 			if !strings.HasPrefix(id, "cs-") && !strings.HasPrefix(id, "ln-") {
 				return
 			}
+			if !isValidPeerDomain(dom) {
+				return
+			}
 			mu.Lock()
-			found = append(found, Peer{IP: ip, Domain: dom, InstanceID: id})
+			found = append(found, Peer{
+				IP:         ip,
+				Domain:     dom,
+				InstanceID: id,
+				DNSPort:    ident.DNSPort,
+			})
 			mu.Unlock()
 		}(ip)
 	}
