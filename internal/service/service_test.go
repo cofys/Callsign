@@ -50,3 +50,24 @@ func TestRenderLaunchdPlist(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderWindowsTaskCommand(t *testing.T) {
+	cmd := RenderWindowsTaskCommand(Spec{
+		BinaryPath: `C:\Program Files\Callsign\callsign.exe`,
+		ConfigPath: `C:\Users\cofy\callsign.yaml`,
+		Domain:     "x,home",
+	})
+	checks := []string{
+		"schtasks /Create /TN Callsign",
+		"/SC ONSTART",
+		"/RU SYSTEM",
+		"/RL HIGHEST",
+		"--domain x,home",
+		`callsign.exe`,
+	}
+	for _, want := range checks {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("windows task command missing %q:\n%s", want, cmd)
+		}
+	}
+}

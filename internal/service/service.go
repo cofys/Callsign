@@ -12,7 +12,7 @@ import (
 const (
 	systemdUnitPath = "/etc/systemd/system/callsign.service"
 	launchdPlist    = "/Library/LaunchDaemons/dev.callsign.daemon.plist"
-	winServiceName  = "Callsign"
+	winTaskName     = "Callsign"
 )
 
 // Spec defines the parameters used to install Callsign as a background OS service.
@@ -94,6 +94,20 @@ func RenderLaunchdPlist(spec Spec) string {
 `, strings.Join(argLines, "\n"), spec.WorkDir)
 }
 
+// RenderWindowsTaskCommand builds the schtasks.exe command line used on Windows.
+// Using Task Scheduler (ONSTART / SYSTEM / HIGHEST) avoids Windows SCM Error 1053
+// while running Callsign automatically on boot with port 80/443/53 privileges.
+func RenderWindowsTaskCommand(spec Spec) string {
+	tr := fmt.Sprintf(`\"%s\" serve`, spec.BinaryPath)
+	if spec.Domain != "" {
+		tr += fmt.Sprintf(" --domain %s", spec.Domain)
+	}
+	if spec.ConfigPath != "" {
+		tr += fmt.Sprintf(` --config \"%s\"`, spec.ConfigPath)
+	}
+	return fmt.Sprintf(`schtasks /Create /TN %s /TR "%s" /SC ONSTART /RU SYSTEM /RL HIGHEST /F`, winTaskName, tr)
+}
+
 // RenderForOS renders the native service configuration for the current operating system.
 func RenderForOS(spec Spec) (path string, content string, err error) {
 	switch runtime.GOOS {
@@ -102,8 +116,7 @@ func RenderForOS(spec Spec) (path string, content string, err error) {
 	case "darwin":
 		return launchdPlist, RenderLaunchdPlist(spec), nil
 	case "windows":
-		binPath := fmt.Sprintf(`"%s" serve --domain %s --config "%s"`, spec.BinaryPath, spec.Domain, spec.ConfigPath)
-		return winServiceName, fmt.Sprintf("sc.exe create %s binPath= %s start= auto", winServiceName, binPath), nil
+		return "Task Scheduler\\" + winTaskName, RenderWindowsTaskCommand(spec) + "\n", nil
 	default:
 		return "", "", fmt.Errorf("unsupported operating system %q for service install", runtime.GOOS)
 	}
@@ -155,7 +168,6 @@ func Install(spec Spec) error {
 		}
 		_ = exec.Command("launchctl", "bootout", "system", launchdPlist).Run()
 		if out, err := exec.Command("launchctl", "bootstrap", "system", launchdPlist).CombinedOutput(); err != nil {
-			// Fallback for older macOS versions
 			if out2, err2 := exec.Command("launchctl", "load", "-w", launchdPlist).CombinedOutput(); err2 != nil {
 				return fmt.Errorf("launchctl load failed: %v (%s / %s)", err2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
 			}
@@ -163,14 +175,27 @@ func Install(spec Spec) error {
 		return nil
 
 	case "windows":
-		binArg := fmt.Sprintf(`"%s" serve --domain %s --config "%s"`, spec.BinaryPath, spec.Domain, spec.ConfigPath)
-		_ = exec.Command("sc.exe", "stop", winServiceName).Run()
-		_ = exec.Command("sc.exe", "delete", winServiceName).Run()
-		if out, err := exec.Command("sc.exe", "create", winServiceName, "binPath=", binArg, "start=", "auto").CombinedOutput(); err != nil {
-			return fmt.Errorf("sc create (run in Administrator terminal): %v (%s)", err, strings.TrimSpace(string(out)))
+		taskRun := fmt.Sprintf(`"%s" serve`, spec.BinaryPath)
+		if spec.Domain != "" {
+			taskRun += fmt.Sprintf(" --domain %s", spec.Domain)
 		}
-		if out, err := exec.Command("sc.exe", "start", winServiceName).CombinedOutput(); err != nil {
-			return fmt.Errorf("sc start: %v (%s)", err, strings.TrimSpace(string(out)))
+		if spec.ConfigPath != "" {
+			taskRun += fmt.Sprintf(` --config "%s"`, spec.ConfigPath)
+		}
+		_ = exec.Command("schtasks", "/End", "/TN", winTaskName).Run()
+		if out, err := exec.Command(
+			"schtasks", "/Create",
+			"/TN", winTaskName,
+			"/TR", taskRun,
+			"/SC", "ONSTART",
+			"/RU", "SYSTEM",
+			"/RL", "HIGHEST",
+			"/F",
+		).CombinedOutput(); err != nil {
+			return fmt.Errorf("schtasks /Create failed (run in Administrator PowerShell): %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.Command("schtasks", "/Run", "/TN", winTaskName).CombinedOutput(); err != nil {
+			return fmt.Errorf("schtasks /Run failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		return nil
 
@@ -199,9 +224,9 @@ func Uninstall() error {
 		return nil
 
 	case "windows":
-		_ = exec.Command("sc.exe", "stop", winServiceName).Run()
-		if out, err := exec.Command("sc.exe", "delete", winServiceName).CombinedOutput(); err != nil {
-			return fmt.Errorf("sc delete (run in Administrator terminal): %v (%s)", err, strings.TrimSpace(string(out)))
+		_ = exec.Command("schtasks", "/End", "/TN", winTaskName).Run()
+		if out, err := exec.Command("schtasks", "/Delete", "/TN", winTaskName, "/F").CombinedOutput(); err != nil {
+			return fmt.Errorf("schtasks /Delete failed (run in Administrator PowerShell): %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		return nil
 
@@ -232,14 +257,14 @@ func Status() (string, error) {
 		return "loaded", nil
 
 	case "windows":
-		out, err := exec.Command("sc.exe", "query", winServiceName).CombinedOutput()
+		out, err := exec.Command("schtasks", "/Query", "/TN", winTaskName, "/FO", "LIST").CombinedOutput()
 		if err != nil {
 			return "not installed", nil
 		}
-		if strings.Contains(string(out), "RUNNING") {
+		if strings.Contains(strings.ToLower(string(out)), "running") {
 			return "running", nil
 		}
-		return "installed (stopped)", nil
+		return "installed (ready)", nil
 
 	default:
 		return "", fmt.Errorf("service status is not supported on %s", runtime.GOOS)
