@@ -3,7 +3,10 @@ package dashboard
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,23 +24,31 @@ import (
 
 // ServiceStatus represents a service combined with its live TCP probe status.
 type ServiceStatus struct {
-	Name      string `json:"name"`
-	Target    string `json:"target"`
-	HostPort  string `json:"hostPort"`
-	LocalURL  string `json:"localUrl"`
-	DomainURL string `json:"domainUrl"`
-	Online    bool   `json:"online"`
-	LatencyMs int64  `json:"latencyMs"`
-	Error     string `json:"error,omitempty"`
+	Name           string `json:"name"`
+	Domain         string `json:"domain,omitempty"`
+	Target         string `json:"target"`
+	HostPort       string `json:"hostPort"`
+	LocalURL       string `json:"localUrl"`
+	DomainURL      string `json:"domainUrl"`
+	HTTPSLocalURL  string `json:"httpsLocalUrl,omitempty"`
+	HTTPSDomainURL string `json:"httpsDomainUrl,omitempty"`
+	Online         bool   `json:"online"`
+	LatencyMs      int64  `json:"latencyMs"`
+	Error          string `json:"error,omitempty"`
 }
 
-// Handler serves the embedded dark-mode Web Dashboard, REST API endpoints (/api/services, /api/status),
-// Streamable HTTP MCP endpoint (/mcp), and Apple iOS/macOS split-DNS .mobileconfig generator.
+// Handler serves the embedded dark-mode Web Dashboard, smart /setup onboarding page,
+// REST API endpoints (/api/services, /api/status), Streamable HTTP MCP endpoint (/mcp),
+// Root CA export (/setup/ca.crt), and Apple iOS/macOS split-DNS + Root CA .mobileconfig generator.
 type Handler struct {
 	store       *config.Store
 	lanIP       net.IP
 	tailscaleIP net.IP
 	mcpHandler  http.Handler
+	caMu        sync.RWMutex
+	caCertDER   []byte
+	caCertPEM   []byte
+	httpsActive bool
 	statusMu    sync.RWMutex
 	statusMap   map[string]netutil.ProbeResult
 	stopProber  chan struct{}
@@ -66,6 +77,16 @@ func (h *Handler) SetMCPHandler(mcpHandler http.Handler) {
 // SetTailscaleIP sets or overrides the detected Tailscale IPv4 address for host validation.
 func (h *Handler) SetTailscaleIP(tsIP net.IP) {
 	h.tailscaleIP = tsIP
+}
+
+// SetCA registers the local Root CA certificate for bundling into ios.mobileconfig
+// and serving at /setup/ca.crt, and records whether the HTTPS listener is active.
+func (h *Handler) SetCA(certDER, certPEM []byte, httpsActive bool) {
+	h.caMu.Lock()
+	h.caCertDER = append([]byte(nil), certDER...)
+	h.caCertPEM = append([]byte(nil), certPEM...)
+	h.httpsActive = httpsActive
+	h.caMu.Unlock()
 }
 
 // Close stops the background health prober.
@@ -113,7 +134,7 @@ func (h *Handler) probeAll() {
 	h.statusMu.Unlock()
 }
 
-// ServeHTTP dispatches dashboard UI, MCP (/mcp), and API routes.
+// ServeHTTP dispatches dashboard UI, smart /setup page, MCP (/mcp), and API routes.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/mcp":
@@ -136,8 +157,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleAddService(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/services/") && r.Method == http.MethodDelete:
 		h.handleDeleteService(w, r)
+	case (r.URL.Path == "/setup" || r.URL.Path == "/setup/") && r.Method == http.MethodGet:
+		h.handleSetupHTML(w, r)
 	case r.URL.Path == "/setup/ios.mobileconfig" && r.Method == http.MethodGet:
 		h.handleIOSMobileConfig(w, r)
+	case r.URL.Path == "/setup/ca.crt" && r.Method == http.MethodGet:
+		h.handleRootCACert(w, r)
 	case r.URL.Path == "/setup/callsign-companion.apk" && r.Method == http.MethodGet:
 		h.handleAndroidCompanionAPK(w, r)
 	default:
@@ -159,29 +184,51 @@ func (h *Handler) isAllowedDashboardHost(rawHost string) bool {
 	if h.tailscaleIP != nil && host == strings.ToLower(h.tailscaleIP.String()) {
 		return true
 	}
-	domain := h.store.Domain()
-	return host == domain || host == domain+".local"
+	for _, d := range h.store.Domains() {
+		if host == d || host == d+".local" {
+			return true
+		}
+	}
+	return false
 }
 
-// isAllowedMutationRequest defends against CSRF and DNS-Rebinding attacks from external websites
-// when a user's browser is on the home LAN.
-func (h *Handler) isAllowedMutationRequest(r *http.Request) bool {
-	// 1. Reject cross-site fetch metadata
+func isLoopbackRemote(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func extractAdminToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Callsign-Token")); tok != "" {
+		return tok
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+// isAllowedMutationRequest enforces CSRF/DNS-rebinding defenses AND restricts
+// non-loopback LAN mutations unless --allow-lan-mutations or a valid --admin-token is provided.
+func (h *Handler) isAllowedMutationRequest(r *http.Request) (bool, string) {
 	secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if secFetch != "" && secFetch != "same-origin" && secFetch != "none" {
-		return false
+		return false, "forbidden cross-origin mutation"
 	}
 
-	// 2. Validate Host header against allowed local hub names/IPs (prevents DNS rebinding)
 	host := strings.ToLower(strings.TrimSpace(r.Host))
 	if hName, _, err := net.SplitHostPort(host); err == nil {
 		host = hName
 	}
 	if !h.isAllowedDashboardHost(host) {
-		return false
+		return false, "forbidden invalid host mutation"
 	}
 
-	// 3. If Origin header is present, ensure its hostname matches the validated Host
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		originHost := strings.ToLower(origin)
 		originHost = strings.TrimPrefix(originHost, "http://")
@@ -190,20 +237,59 @@ func (h *Handler) isAllowedMutationRequest(r *http.Request) bool {
 			originHost = oName
 		}
 		if originHost != host {
-			return false
+			return false, "forbidden origin mismatch"
 		}
 	}
 
-	return true
+	if isLoopbackRemote(r.RemoteAddr) {
+		return true, ""
+	}
+
+	if expected := h.store.AdminToken(); expected != "" {
+		provided := extractAdminToken(r)
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1 {
+			return true, ""
+		}
+		return false, "admin token required for remote/LAN mutations (pass X-Callsign-Token or Authorization: Bearer)"
+	}
+
+	if h.store.AllowLANMutations() {
+		return true, ""
+	}
+
+	return false, "LAN web mutations are disabled by default; use the CLI on the host or start with --admin-token / --allow-lan-mutations"
+}
+
+func computePeerProof(secret, instanceID, domain string, dnsPort int) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d", instanceID, strings.Trim(strings.ToLower(domain), "."), dnsPort)))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (h *Handler) handleGetIdentity(w http.ResponseWriter, r *http.Request) {
+	h.caMu.RLock()
+	httpsActive := h.httpsActive
+	h.caMu.RUnlock()
+
+	instanceID := h.store.InstanceID()
+	domain := h.store.Domain()
+	dnsPort := h.store.DNSPort()
+
 	payload := map[string]any{
-		"instanceId": h.store.InstanceID(),
-		"domain":     h.store.Domain(),
-		"lanIp":      h.lanIP.String(),
-		"dnsPort":    h.store.DNSPort(),
-		"httpPort":   h.store.HTTPPort(),
+		"instanceId":  instanceID,
+		"domain":      domain,
+		"domains":     h.store.Domains(),
+		"lanIp":       h.lanIP.String(),
+		"dnsPort":     dnsPort,
+		"httpPort":    h.store.HTTPPort(),
+		"httpsPort":   h.store.HTTPSPort(),
+		"httpsActive": httpsActive,
+	}
+	if h.tailscaleIP != nil {
+		payload["tailscaleIp"] = h.tailscaleIP.String()
+	}
+	if secret := h.store.PeerSecret(); secret != "" {
+		payload["peerProof"] = computePeerProof(secret, instanceID, domain, dnsPort)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
@@ -214,10 +300,20 @@ func (h *Handler) Snapshot() []ServiceStatus {
 	svcs := h.store.List()
 	domain := h.store.Domain()
 	httpPort := h.store.HTTPPort()
+	httpsPort := h.store.HTTPSPort()
+
 	portSuffix := ""
 	if httpPort != 80 && httpPort > 0 {
 		portSuffix = fmt.Sprintf(":%d", httpPort)
 	}
+	httpsPortSuffix := ""
+	if httpsPort != 443 && httpsPort > 0 {
+		httpsPortSuffix = fmt.Sprintf(":%d", httpsPort)
+	}
+
+	h.caMu.RLock()
+	httpsActive := h.httpsActive
+	h.caMu.RUnlock()
 
 	h.statusMu.RLock()
 	defer h.statusMu.RUnlock()
@@ -228,37 +324,66 @@ func (h *Handler) Snapshot() []ServiceStatus {
 		if !ok {
 			probe = netutil.ProbeTCP(s.HostPort, 400*time.Millisecond)
 		}
-		out = append(out, ServiceStatus{
+		row := ServiceStatus{
 			Name:      s.Name,
+			Domain:    s.EffectiveDomain(domain),
 			Target:    s.TargetURL,
 			HostPort:  s.HostPort,
-			LocalURL:  fmt.Sprintf("http://%s.local%s", s.Name, portSuffix),
-			DomainURL: fmt.Sprintf("http://%s.%s%s", s.Name, domain, portSuffix),
+			LocalURL:  fmt.Sprintf("http://%s%s", s.LocalFQDN(), portSuffix),
+			DomainURL: fmt.Sprintf("http://%s%s", s.FQDN(domain), portSuffix),
 			Online:    probe.Online,
 			LatencyMs: probe.LatencyMs,
 			Error:     probe.Error,
-		})
+		}
+		if httpsActive {
+			row.HTTPSLocalURL = fmt.Sprintf("https://%s%s", s.LocalFQDN(), httpsPortSuffix)
+			row.HTTPSDomainURL = fmt.Sprintf("https://%s%s", s.FQDN(domain), httpsPortSuffix)
+		}
+		out = append(out, row)
 	}
 	return out
 }
 
 func (h *Handler) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	h.probeAll()
+	h.caMu.RLock()
+	httpsActive := h.httpsActive
+	hasCA := len(h.caCertPEM) > 0
+	h.caMu.RUnlock()
+
+	isLocal := isLoopbackRemote(r.RemoteAddr)
+	adminTokReq := !isLocal && h.store.AdminToken() != ""
+	canMutate := isLocal || h.store.AllowLANMutations() || h.store.AdminToken() != ""
+
+	tsIP := ""
+	if h.tailscaleIP != nil {
+		tsIP = h.tailscaleIP.String()
+	}
+
 	payload := map[string]any{
-		"instanceId": h.store.InstanceID(),
-		"domain":     h.store.Domain(),
-		"lanIp":      h.lanIP.String(),
-		"httpPort":   h.store.HTTPPort(),
-		"dnsPort":    h.store.DNSPort(),
-		"services":   h.Snapshot(),
+		"instanceId":         h.store.InstanceID(),
+		"domain":             h.store.Domain(),
+		"domains":            h.store.Domains(),
+		"lanIp":              h.lanIP.String(),
+		"tailscaleIp":        tsIP,
+		"httpPort":           h.store.HTTPPort(),
+		"httpsPort":          h.store.HTTPSPort(),
+		"httpsActive":        httpsActive,
+		"hasCA":              hasCA,
+		"dnsPort":            h.store.DNSPort(),
+		"canMutate":          canMutate,
+		"adminTokenRequired": adminTokReq,
+		"services":           h.Snapshot(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
-	if !h.isAllowedMutationRequest(r) {
-		http.Error(w, `{"error":"forbidden cross-origin or invalid host mutation"}`, http.StatusForbidden)
+	if ok, reason := h.isAllowedMutationRequest(r); !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
 		return
 	}
 
@@ -300,8 +425,10 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request) {
-	if !h.isAllowedMutationRequest(r) {
-		http.Error(w, `{"error":"forbidden cross-origin or invalid host mutation"}`, http.StatusForbidden)
+	if ok, reason := h.isAllowedMutationRequest(r); !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
 		return
 	}
 
@@ -325,13 +452,73 @@ func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request) {
 // GenerateMobileConfigXML builds a valid Apple Configuration Profile (.mobileconfig)
 // with payload type com.apple.dnsSettings.managed and SupplementalMatchDomains.
 func GenerateMobileConfigXML(domain, lanIP string) string {
-	cleanDomain := strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
-	if cleanDomain == "" {
-		cleanDomain = "lan"
+	return GenerateMobileConfigXMLWithCA([]string{domain}, lanIP, nil)
+}
+
+// GenerateMobileConfigXMLMulti builds an Apple Configuration Profile (.mobileconfig)
+// covering all active custom local extensions plus .local in one tap.
+func GenerateMobileConfigXMLMulti(domains []string, lanIP string) string {
+	return GenerateMobileConfigXMLWithCA(domains, lanIP, nil)
+}
+
+// GenerateMobileConfigXMLWithCA builds an Apple Configuration Profile (.mobileconfig)
+// covering all active custom local extensions plus .local and, when caCertDER is provided,
+// bundles Callsign's local Root CA (com.apple.security.root) for trusted local HTTPS.
+func GenerateMobileConfigXMLWithCA(domains []string, lanIP string, caCertDER []byte) string {
+	seen := make(map[string]bool)
+	cleaned := make([]string, 0, len(domains)+1)
+	for _, d := range domains {
+		c := strings.Trim(strings.ToLower(strings.TrimSpace(d)), ".")
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		cleaned = append(cleaned, c)
+	}
+	if len(cleaned) == 0 {
+		cleaned = []string{"lan"}
+	}
+	primary := cleaned[0]
+
+	var matchDomains strings.Builder
+	for _, d := range cleaned {
+		matchDomains.WriteString(fmt.Sprintf("\t\t\t\t\t<string>%s</string>\n", html.EscapeString(d)))
+	}
+	if !seen["local"] {
+		matchDomains.WriteString("\t\t\t\t\t<string>local</string>\n")
 	}
 
-	outerUUID := deterministicUUID("callsign-profile-" + cleanDomain + "-" + lanIP)
-	innerUUID := deterministicUUID("callsign-dns-payload-" + cleanDomain + "-" + lanIP)
+	outerUUID := deterministicUUID("callsign-profile-" + primary + "-" + lanIP)
+	innerUUID := deterministicUUID("callsign-dns-payload-" + primary + "-" + lanIP)
+
+	caPayload := ""
+	if len(caCertDER) > 0 {
+		caUUID := deterministicUUID("callsign-root-ca-" + primary + "-" + lanIP)
+		caBase64 := base64.StdEncoding.EncodeToString(caCertDER)
+		caPayload = fmt.Sprintf(`		<dict>
+			<key>PayloadCertificateFileName</key>
+			<string>callsign-local-ca.cer</string>
+			<key>PayloadContent</key>
+			<data>%s</data>
+			<key>PayloadDescription</key>
+			<string>Installs Callsign's local Root CA for trusted HTTPS on your LAN domains.</string>
+			<key>PayloadDisplayName</key>
+			<string>Callsign Local Root CA</string>
+			<key>PayloadIdentifier</key>
+			<string>dev.callsign.ca.%s.root</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.root</string>
+			<key>PayloadUUID</key>
+			<string>%s</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+`,
+			caBase64,
+			html.EscapeString(primary),
+			caUUID,
+		)
+	}
 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -350,9 +537,7 @@ func GenerateMobileConfigXML(domain, lanIP string) string {
 				</array>
 				<key>SupplementalMatchDomains</key>
 				<array>
-					<string>%s</string>
-					<string>local</string>
-				</array>
+%s				</array>
 			</dict>
 			<key>PayloadDescription</key>
 			<string>Routes *.%s local LAN domains to %s</string>
@@ -367,11 +552,11 @@ func GenerateMobileConfigXML(domain, lanIP string) string {
 			<key>PayloadVersion</key>
 			<integer>1</integer>
 		</dict>
-	</array>
+%s	</array>
 	<key>PayloadDescription</key>
-	<string>Zero-config split-DNS profile generated by Callsign so your iPhone, iPad, or Mac resolves *.%s directly via %s without changing router DHCP.</string>
+	<string>Zero-config split-DNS and local HTTPS Root CA profile generated by Callsign so your iPhone, iPad, or Mac resolves *.%s directly via %s without changing router DHCP.</string>
 	<key>PayloadDisplayName</key>
-	<string>Callsign — .%s Local Domain</string>
+	<string>Callsign — .%s Local Domain &amp; HTTPS</string>
 	<key>PayloadIdentifier</key>
 	<string>dev.callsign.profile.%s</string>
 	<key>PayloadOrganization</key>
@@ -388,16 +573,17 @@ func GenerateMobileConfigXML(domain, lanIP string) string {
 </plist>
 `,
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		matchDomains.String(),
+		html.EscapeString(primary),
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		html.EscapeString(primary),
+		html.EscapeString(primary),
 		innerUUID,
-		html.EscapeString(cleanDomain),
+		caPayload,
+		html.EscapeString(primary),
 		html.EscapeString(lanIP),
-		html.EscapeString(cleanDomain),
-		html.EscapeString(cleanDomain),
+		html.EscapeString(primary),
+		html.EscapeString(primary),
 		outerUUID,
 	)
 }
@@ -412,11 +598,29 @@ func deterministicUUID(seed string) string {
 
 func (h *Handler) handleIOSMobileConfig(w http.ResponseWriter, r *http.Request) {
 	domain := h.store.Domain()
-	xml := GenerateMobileConfigXML(domain, h.lanIP.String())
+	h.caMu.RLock()
+	caDER := append([]byte(nil), h.caCertDER...)
+	h.caMu.RUnlock()
+
+	xml := GenerateMobileConfigXMLWithCA(h.store.Domains(), h.lanIP.String(), caDER)
 	filename := fmt.Sprintf("callsign-%s.mobileconfig", domain)
 	w.Header().Set("Content-Type", "application/x-apple-aspen-config; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	_, _ = w.Write([]byte(xml))
+}
+
+func (h *Handler) handleRootCACert(w http.ResponseWriter, r *http.Request) {
+	h.caMu.RLock()
+	pemBytes := append([]byte(nil), h.caCertPEM...)
+	h.caMu.RUnlock()
+
+	if len(pemBytes) == 0 {
+		http.Error(w, "local HTTPS Root CA is disabled on this daemon", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="callsign-local-ca.crt"`)
+	_, _ = w.Write(pemBytes)
 }
 
 func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Request) {
@@ -425,7 +629,6 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", "application/vnd.android.package-archive")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 
-	// If a pre-built universal APK exists alongside the daemon, serve it directly:
 	for _, candidate := range []string{"callsign-companion-universal.apk"} {
 		if rawApk, err := os.ReadFile(candidate); err == nil && len(rawApk) > 0 {
 			_, _ = w.Write(rawApk)
@@ -433,15 +636,15 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	// Otherwise, dynamically package an APK archive pre-seeded with assets/callsign.json
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 
 	cfgBytes, _ := json.MarshalIndent(map[string]any{
 		"lanIp":      h.lanIP.String(),
 		"domain":     domain,
+		"domains":    h.store.Domains(),
 		"instanceId": h.store.InstanceID(),
-		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domain=%s&id=%s", h.lanIP.String(), domain, h.store.InstanceID()),
+		"deepLink":   fmt.Sprintf("callsign://configure?ip=%s&domains=%s&id=%s", h.lanIP.String(), strings.Join(h.store.Domains(), ","), h.store.InstanceID()),
 	}, "", "  ")
 
 	if fw, err := zw.Create("assets/callsign.json"); err == nil {
@@ -454,10 +657,203 @@ func (h *Handler) handleAndroidCompanionAPK(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(buf.Bytes())
 }
 
+func (h *Handler) handleSetupHTML(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(setupHTML))
+}
+
 func (h *Handler) handleIndexHTML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(dashboardHTML))
 }
+
+// Smart OS-detecting onboarding page served at /setup.
+const setupHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Callsign — Connect This Device</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f19;
+      --surface: #111827;
+      --border: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 28px 18px 56px;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card.primary { border-color: var(--accent); }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #082f49;
+      background: var(--accent);
+      padding: 3px 8px;
+      border-radius: 999px;
+      align-self: flex-start;
+    }
+    h2 { font-size: 17px; }
+    p, li { color: var(--muted); font-size: 14px; line-height: 1.55; }
+    ol { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    .btn-primary { background: var(--accent); color: #082f49; border-color: transparent; }
+    .code {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      color: #e2e8f0;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>Connect This Device</h1>
+        <p class="sub" id="meta">Loading network info…</p>
+      </div>
+      <a class="btn" href="/">← Back to Hub</a>
+    </div>
+
+    <div id="recommended-card" class="card primary"></div>
+
+    <div class="card">
+      <h2>Zero-App Option 1: Tailscale (Works Anywhere — Wi-Fi &amp; 5G)</h2>
+      <p>Already use Tailscale? You don't need the Android app or iOS profile — every phone and laptop on your tailnet resolves your custom extensions automatically, even off Wi-Fi.</p>
+      <ol>
+        <li>Open <strong>Tailscale Admin → DNS → Nameservers → Add custom nameserver</strong>.</li>
+        <li>Enter this host's Tailscale IP: <code id="ts-ip">detecting…</code></li>
+        <li>Enable <strong>Restrict to domain</strong> for: <code id="ts-domains">.x</code></li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <h2>Zero-App Option 2: Whole-Home Router DNS</h2>
+      <p>Set your Wi-Fi router's Primary DNS (DHCP) once to <code id="router-ip">192.168.1.x</code> so every phone, laptop, and smart TV on Wi-Fi works automatically with zero apps.</p>
+    </div>
+  </div>
+
+  <script>
+    function esc(s) {
+      return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function detectOS() {
+      const ua = navigator.userAgent || '';
+      if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+      if (/Android/i.test(ua)) return 'android';
+      if (/Macintosh|Mac OS X/i.test(ua)) return 'macos';
+      if (/Windows/i.test(ua)) return 'windows';
+      return 'linux';
+    }
+
+    async function init() {
+      const res = await fetch('/api/status');
+      const d = await res.json();
+      const domains = (d.domains && d.domains.length) ? d.domains : [d.domain];
+      const extList = domains.map(x => '.' + x).join(', ');
+      const deepLink = 'callsign://configure?ip=' + encodeURIComponent(d.lanIp) +
+        '&domains=' + encodeURIComponent(domains.join(',')) +
+        '&id=' + encodeURIComponent(d.instanceId || '');
+
+      document.getElementById('meta').textContent =
+        'LAN IP: ' + d.lanIp + ' · Extensions: ' + extList + (d.httpsActive ? ' · Local HTTPS Active' : '');
+      document.getElementById('router-ip').textContent = d.lanIp;
+      document.getElementById('ts-ip').textContent = d.tailscaleIp || '(install Tailscale on this host to enable)';
+      document.getElementById('ts-domains').textContent = domains.join(', ');
+
+      const os = detectOS();
+      const card = document.getElementById('recommended-card');
+
+      if (os === 'ios' || os === 'macos') {
+        card.innerHTML =
+          '<span class="badge">Recommended for ' + (os === 'ios' ? 'iPhone / iPad' : 'Mac') + '</span>' +
+          '<h2>1-Tap Split-DNS + Local HTTPS Profile</h2>' +
+          '<p>Installs Split-DNS for <strong>' + esc(extList) + '</strong> plus the local HTTPS Root CA in one download.</p>' +
+          '<div class="actions"><a class="btn btn-primary" href="/setup/ios.mobileconfig">Install DNS + HTTPS Profile</a></div>' +
+          '<ol>' +
+            '<li>Tap <strong>Allow</strong>, then open <strong>Settings → General → VPN &amp; Device Management</strong> and tap <strong>Install</strong>.</li>' +
+            '<li>For green-lock HTTPS on iOS: open <strong>Settings → General → About → Certificate Trust Settings</strong> and toggle <strong>Callsign Local Root CA</strong> on.</li>' +
+          '</ol>';
+      } else if (os === 'android') {
+        card.innerHTML =
+          '<span class="badge">Recommended for Android</span>' +
+          '<h2>Callsign Android Split-DNS Companion</h2>' +
+          '<p>Stock Android Chrome ignores .local and custom LAN extensions without a split-DNS helper. Install once, then tap Auto-Configure:</p>' +
+          '<div class="actions">' +
+            '<a class="btn btn-primary" href="/setup/callsign-companion.apk">1. Download Companion APK</a>' +
+            '<a class="btn" href="' + esc(deepLink) + '">2. Auto-Configure App</a>' +
+            (d.hasCA ? '<a class="btn" href="/setup/ca.crt">Optional: HTTPS Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<p style="font-size:12px;">Normal internet traffic never passes through the companion tunnel, and it stays dormant on public Wi-Fi.</p>';
+      } else if (os === 'windows') {
+        card.innerHTML =
+          '<span class="badge">Recommended for Windows</span>' +
+          '<h2>Trust Local HTTPS &amp; Point DNS</h2>' +
+          '<p>Download the Root CA certificate to get green-lock HTTPS in Chrome/Edge, or run <code>callsign setup</code> on this PC:</p>' +
+          '<div class="actions">' +
+            (d.hasCA ? '<a class="btn btn-primary" href="/setup/ca.crt">Download Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<div class="code">irm https://raw.githubusercontent.com/cofys/Callsign/main/install.ps1 | iex</div>';
+      } else {
+        card.innerHTML =
+          '<span class="badge">Recommended for Linux</span>' +
+          '<h2>Trust Local HTTPS &amp; Connect</h2>' +
+          '<p>Download the Root CA certificate or install Callsign directly on this machine:</p>' +
+          '<div class="actions">' +
+            (d.hasCA ? '<a class="btn btn-primary" href="/setup/ca.crt">Download Root CA (.crt)</a>' : '') +
+          '</div>' +
+          '<div class="code">curl -fsSL https://raw.githubusercontent.com/cofys/Callsign/main/install.sh | sh</div>';
+      }
+    }
+    init();
+  </script>
+</body>
+</html>`
 
 // Embedded zero-dependency dark-mode HTML/CSS/JS dashboard with offline SVG QR code generator.
 const dashboardHTML = `<!DOCTYPE html>
@@ -576,7 +972,7 @@ const dashboardHTML = `<!DOCTYPE html>
       border-radius: 12px;
       padding: 24px;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
       gap: 24px;
     }
     .onboarding h2 { font-size: 16px; margin-bottom: 8px; }
@@ -639,8 +1035,9 @@ const dashboardHTML = `<!DOCTYPE html>
         <p id="hub-subtitle">Loading LAN telemetry…</p>
       </div>
       <div class="header-actions">
-        <a class="btn" href="/setup/ios.mobileconfig">Download iOS/macOS DNS Profile</a>
-        <button class="btn-primary" onclick="openAddModal()">+ Add Service</button>
+        <a class="btn" href="/setup">Connect Phone / Devices</a>
+        <a class="btn" id="ca-download-btn" href="/setup/ca.crt" style="display:none;">Root CA (.crt)</a>
+        <button class="btn-primary" id="add-service-btn" onclick="openAddModal()">+ Add Service</button>
       </div>
     </header>
 
@@ -650,12 +1047,17 @@ const dashboardHTML = `<!DOCTYPE html>
       <div>
         <h2>1. Zero-Config Instant Access (.local)</h2>
         <p>Every phone, tablet, and laptop on this Wi-Fi can open <strong>http://&lt;service&gt;.local</strong> right now via Multicast DNS (UDP 5353) with zero setup.</p>
-        <div class="code-box" id="example-local">http://hq.local</div>
+        <div class="code-box" id="example-local">http://plex.local</div>
       </div>
       <div>
-        <h2>2. Custom Domain Access (<span id="domain-label">.lan</span>)</h2>
-        <p>To resolve custom domains on your iPhone or Mac without touching your router, install the 1-click Split-DNS profile or point your Wi-Fi DNS to:</p>
+        <h2>2. Custom Extensions (<span id="domain-label">.x</span>)</h2>
+        <p>Open <strong>/setup</strong> on any phone or laptop for 1-tap onboarding, or point your Wi-Fi / Tailscale Split-DNS to:</p>
         <div class="code-box" id="dns-ip-box">192.168.1.x (Port 53)</div>
+      </div>
+      <div>
+        <h2>3. Trusted Local HTTPS (Auto-CA)</h2>
+        <p>Run <code>sudo callsign trust</code> on your computer, or on iOS enable full trust under <strong>Settings → General → About → Certificate Trust Settings</strong>.</p>
+        <div class="code-box" id="https-status-box">Checking HTTPS…</div>
       </div>
     </section>
   </div>
@@ -663,19 +1065,19 @@ const dashboardHTML = `<!DOCTYPE html>
   <!-- Add Service Modal -->
   <div id="add-modal" class="modal-backdrop">
     <div class="modal">
-      <h3>Add LAN Service</h3>
+      <h3>Add Local Domain</h3>
       <form onsubmit="submitService(event)">
         <div class="field">
-          <label>Service Name (e.g. hq, plex, nas)</label>
-          <input id="svc-name" required placeholder="hq" />
+          <label>Name or Custom Domain (e.g. plex, api.john, blog.home)</label>
+          <input id="svc-name" required placeholder="plex or api.john" />
         </div>
         <div class="field">
-          <label>Target Port or Host:Port (e.g. 3100 or 192.168.1.50:8080)</label>
-          <input id="svc-target" required placeholder="3100" />
+          <label>Target Port or Host:Port (e.g. 32400 or 192.168.1.50:8080)</label>
+          <input id="svc-target" required placeholder="32400" />
         </div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;">
           <button type="button" onclick="closeModals()">Cancel</button>
-          <button type="submit" class="btn-primary">Save & Announce</button>
+          <button type="submit" class="btn-primary">Save &amp; Announce</button>
         </div>
       </form>
     </div>
@@ -694,37 +1096,69 @@ const dashboardHTML = `<!DOCTYPE html>
   </div>
 
   <script>
+    let adminTokenRequired = false;
+    function esc(str) {
+      return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    }
+
+    function authHeaders(extra) {
+      const headers = Object.assign({}, extra || {});
+      if (adminTokenRequired) {
+        let tok = sessionStorage.getItem('callsign_admin_token') || '';
+        if (!tok) {
+          tok = window.prompt('Enter Callsign admin token:') || '';
+          if (tok) sessionStorage.setItem('callsign_admin_token', tok);
+        }
+        if (tok) headers['X-Callsign-Token'] = tok;
+      }
+      return headers;
+    }
+
     async function loadStatus() {
       const res = await fetch('/api/status');
       const data = await res.json();
-      document.getElementById('hub-title').textContent = data.domain + '.local — LAN Hub';
+      adminTokenRequired = !!data.adminTokenRequired;
+      const canMutate = !!data.canMutate;
+      const domList = (data.domains && data.domains.length ? data.domains : [data.domain]).map(d => '.' + d).join(', ');
+      document.getElementById('hub-title').textContent = data.domain + '.local — Callsign Hub';
       document.getElementById('hub-subtitle').textContent =
-        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · DNS: .' + data.domain;
-      document.getElementById('domain-label').textContent = '.' + data.domain;
+        'Host LAN IP: ' + data.lanIp + ' · mDNS: 224.0.0.251:5353 · Extensions: ' + domList + (canMutate ? '' : ' · Read-Only on LAN');
+      document.getElementById('domain-label').textContent = domList;
       document.getElementById('dns-ip-box').textContent = 'DNS Server: ' + data.lanIp + ' (UDP/TCP ' + data.dnsPort + ')';
+      document.getElementById('ca-download-btn').style.display = data.hasCA ? 'inline-flex' : 'none';
+      document.getElementById('add-service-btn').style.display = canMutate ? 'inline-flex' : 'none';
+      document.getElementById('https-status-box').textContent = data.httpsActive
+        ? 'Active on TCP ' + data.httpsPort + ' (Auto-CA)'
+        : 'Disabled (HTTP only)';
 
       const grid = document.getElementById('service-grid');
       if (!data.services || data.services.length === 0) {
-        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Click "+ Add Service" or run <code>callsign add plex=32400</code>.</p></div>';
+        grid.innerHTML = '<div class="card"><p style="color:var(--muted)">No services configured yet. Run <code>callsign add plex=32400</code> or <code>callsign add api.john=8000</code> on the host.</p></div>';
         return;
       }
-      document.getElementById('example-local').textContent = data.services[0].localUrl;
+      document.getElementById('example-local').textContent = data.services[0].httpsLocalUrl || data.services[0].localUrl;
       grid.innerHTML = data.services.map(s => {
         const badge = s.online
-          ? '<span class="status" style="color:var(--green)"><span class="dot online"></span>Online · ' + s.latencyMs + 'ms</span>'
+          ? '<span class="status" style="color:var(--green)"><span class="dot online"></span>Online · ' + esc(s.latencyMs) + 'ms</span>'
           : '<span class="status" style="color:var(--red)"><span class="dot offline"></span>Offline</span>';
+        const ext = s.domain ? '.' + s.domain : '.' + data.domain;
+        const primaryUrl = s.httpsDomainUrl || s.domainUrl;
+        const localUrl = s.httpsLocalUrl || s.localUrl;
+        const rmBtn = canMutate
+          ? '<button data-name="' + esc(s.name) + '" onclick="removeService(this.dataset.name)" style="color:#fca5a5">Remove</button>'
+          : '';
         return '<div class="card">' +
           '<div class="card-top">' +
-            '<div><div class="svc-name">' + s.name + '</div><div class="svc-target">→ ' + s.target + '</div></div>' +
+            '<div><div class="svc-name">' + esc(s.name) + '</div><div class="svc-target">→ ' + esc(s.target) + '</div></div>' +
             badge +
           '</div>' +
           '<div class="links">' +
-            '<div class="link-row"><a href="' + s.localUrl + '" target="_blank">' + s.localUrl + '</a><span class="tag">mDNS</span></div>' +
-            '<div class="link-row"><a href="' + s.domainUrl + '" target="_blank">' + s.domainUrl + '</a><span class="tag">.' + data.domain + '</span></div>' +
+            '<div class="link-row"><a href="' + esc(localUrl) + '" target="_blank">' + esc(localUrl) + '</a><span class="tag">mDNS</span></div>' +
+            '<div class="link-row"><a href="' + esc(primaryUrl) + '" target="_blank">' + esc(primaryUrl) + '</a><span class="tag">' + esc(ext) + '</span></div>' +
           '</div>' +
           '<div class="card-actions">' +
-            '<button onclick="showQR(\'' + s.name + '\', \'' + s.localUrl + '\')">QR Code</button>' +
-            '<button onclick="removeService(\'' + s.name + '\')" style="color:#fca5a5">Remove</button>' +
+            '<button data-name="' + esc(s.name) + '" data-url="' + esc(localUrl) + '" onclick="showQR(this.dataset.name, this.dataset.url)">QR Code</button>' +
+            rmBtn +
           '</div>' +
         '</div>';
       }).join('');
@@ -742,7 +1176,7 @@ const dashboardHTML = `<!DOCTYPE html>
       const target = document.getElementById('svc-target').value.trim();
       const res = await fetch('/api/services', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: authHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ name, target })
       });
       if (res.ok) {
@@ -751,19 +1185,27 @@ const dashboardHTML = `<!DOCTYPE html>
         closeModals();
         loadStatus();
       } else {
-        const err = await res.json();
+        if (res.status === 403) sessionStorage.removeItem('callsign_admin_token');
+        const err = await res.json().catch(() => ({}));
         alert(err.error || 'Failed to add service');
       }
     }
 
     async function removeService(name) {
-      await fetch('/api/services/' + encodeURIComponent(name), { method: 'DELETE' });
+      const res = await fetch('/api/services/' + encodeURIComponent(name), {
+        method: 'DELETE',
+        headers: authHeaders()
+      });
+      if (!res.ok) {
+        if (res.status === 403) sessionStorage.removeItem('callsign_admin_token');
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'Failed to remove service');
+      }
       loadStatus();
     }
 
-    // Compact offline deterministic QR matrix SVG renderer
     function showQR(name, url) {
-      document.getElementById('qr-title').textContent = name + '.local — Mobile Access';
+      document.getElementById('qr-title').textContent = name + ' — Mobile Access';
       document.getElementById('qr-url').textContent = url;
       document.getElementById('qr-container').innerHTML = renderOfflineQR(url);
       document.getElementById('qr-modal').classList.add('open');

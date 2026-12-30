@@ -2,6 +2,9 @@ package dnsserver
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,17 +22,7 @@ import (
 // Peer is a sibling Callsign daemon on the LAN that owns a different custom
 // domain. Multi-daemon households run one daemon per box/project; peers let
 // any single daemon resolve EVERY daemon's names, so clients (phones,
-// laptops) only ever need one daemon's address:
-//
-//   - A query under a peer's domain is forwarded to that peer verbatim.
-//   - A `.local` name this daemon doesn't know is offered to each peer
-//     before answering NXDOMAIN (every daemon serves its own services
-//     under `.local`). Queries that arrive FROM a peer are never
-//     re-forwarded — one hop maximum, so forwarding can't loop.
-//
-// Peers come from static config (`peers:` in callsign.yaml) plus automatic
-// discovery: a periodic /24 scan for the same `/api/identity` endpoint the
-// Android companion's Auto-Discover uses.
+// laptops) only ever need one daemon's address.
 type Peer struct {
 	IP         string
 	Domain     string // without dots, e.g. "proj"
@@ -42,6 +35,23 @@ const (
 	peerProbeTimeout      = 700 * time.Millisecond
 	peerMissTimeout       = 500 * time.Millisecond
 )
+
+// ComputePeerProof returns an HMAC-SHA256 hex digest binding a daemon's
+// identity (instanceID, primary domain, DNS port) to a shared peer secret.
+func ComputePeerProof(secret, instanceID, domain string, dnsPort int) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d", instanceID, strings.Trim(strings.ToLower(domain), "."), dnsPort)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyPeerProof validates a peer's HMAC proof in constant time.
+func VerifyPeerProof(secret, instanceID, domain string, dnsPort int, proof string) bool {
+	if strings.TrimSpace(secret) == "" || strings.TrimSpace(proof) == "" {
+		return false
+	}
+	expected := ComputePeerProof(secret, instanceID, domain, dnsPort)
+	return hmac.Equal([]byte(strings.ToLower(strings.TrimSpace(proof))), []byte(expected))
+}
 
 // isValidPeerDomain verifies that an auto-discovered peer's claimed domain is a
 // safe private custom suffix (TierGreen) so a rogue host on the LAN cannot
@@ -133,7 +143,7 @@ func (s *Server) tryPeersForLocalMiss(r *dns.Msg) *dns.Msg {
 }
 
 // discoverPeersLoop keeps the peer table fresh: static config plus a /24
-// identity scan, refreshed every minute.
+// identity scan (unless --no-peer-discovery is set), refreshed every minute.
 func (s *Server) discoverPeersLoop(ctx context.Context) {
 	s.refreshPeers()
 	ticker := time.NewTicker(peerDiscoveryInterval)
@@ -149,12 +159,16 @@ func (s *Server) discoverPeersLoop(ctx context.Context) {
 }
 
 func (s *Server) refreshPeers() {
-	ownDomain := s.store.Domain()
+	ownDomains := make(map[string]bool)
+	for _, d := range s.store.Domains() {
+		ownDomains[d] = true
+	}
+
 	merged := []Peer{}
 	seen := map[string]bool{} // by IP
 
 	add := func(p Peer) {
-		if p.IP == "" || p.Domain == "" || p.Domain == ownDomain {
+		if p.IP == "" || p.Domain == "" || ownDomains[p.Domain] {
 			return
 		}
 		if seen[p.IP] {
@@ -167,8 +181,10 @@ func (s *Server) refreshPeers() {
 	for _, p := range s.store.Peers() {
 		add(Peer{IP: p.IP, Domain: p.Domain})
 	}
-	for _, p := range s.scanForPeers() {
-		add(p)
+	if !s.store.NoPeerDiscovery() {
+		for _, p := range s.scanForPeers() {
+			add(p)
+		}
 	}
 	s.setPeers(merged)
 }
@@ -177,6 +193,7 @@ type identityResponse struct {
 	InstanceID string `json:"instanceId"`
 	Domain     string `json:"domain"`
 	DNSPort    int    `json:"dnsPort"`
+	PeerProof  string `json:"peerProof,omitempty"`
 }
 
 // scanForPeers probes every host on the daemon's LAN /24 for
@@ -188,6 +205,7 @@ func (s *Server) scanForPeers() []Peer {
 	}
 	prefix := lanIP.String()
 	prefix = prefix[:strings.LastIndex(prefix, ".")+1]
+	peerSecret := s.store.PeerSecret()
 
 	httpClient := &http.Client{Timeout: peerProbeTimeout}
 	found := []Peer{}
@@ -235,6 +253,9 @@ func (s *Server) scanForPeers() []Peer {
 				return
 			}
 			if !isValidPeerDomain(dom) {
+				return
+			}
+			if peerSecret != "" && !VerifyPeerProof(peerSecret, id, dom, ident.DNSPort, ident.PeerProof) {
 				return
 			}
 			mu.Lock()

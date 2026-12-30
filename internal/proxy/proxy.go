@@ -57,6 +57,7 @@ func (rt *Router) SetTailscaleIP(tsIP net.IP) {
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := stripPort(r.Host)
 	domain := rt.store.Domain()
+	domains := rt.store.Domains()
 
 	// Always allow direct access to the health check ping endpoint for 502 auto-retry polling.
 	if r.URL.Path == "/__callsign_ping" {
@@ -65,19 +66,18 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Base hub hostnames route to the Web Dashboard
-	if rt.isHubHost(host, domain) {
+	if rt.isHubHost(host, domains) {
 		rt.dashboard.ServeHTTP(w, r)
 		return
 	}
 
-	svcName := extractServiceName(host, domain)
-	if svcName == "" {
-		rt.dashboard.ServeHTTP(w, r)
-		return
-	}
-
-	svc, ok := rt.store.Get(svcName)
+	svc, ok := rt.store.ResolveHost(host)
 	if !ok {
+		svcName := extractServiceName(host, domains)
+		if svcName == "" {
+			rt.dashboard.ServeHTTP(w, r)
+			return
+		}
 		rt.renderUnknownServicePage(w, r, svcName, host, domain)
 		return
 	}
@@ -120,11 +120,14 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleUpstreamPing(w http.ResponseWriter, r *http.Request, host, domain string) {
-	svcName := r.URL.Query().Get("service")
-	if svcName == "" {
-		svcName = extractServiceName(host, domain)
+	svcName := strings.TrimSpace(r.URL.Query().Get("service"))
+	var svc config.Service
+	var ok bool
+	if svcName != "" {
+		svc, ok = rt.store.Get(svcName)
+	} else {
+		svc, ok = rt.store.ResolveHost(host)
 	}
-	svc, ok := rt.store.Get(svcName)
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"online":false}`))
@@ -143,7 +146,7 @@ func (rt *Router) handleUpstreamPing(w http.ResponseWriter, r *http.Request, hos
 	_, _ = w.Write([]byte(`{"online":true}`))
 }
 
-func (rt *Router) isHubHost(host, domain string) bool {
+func (rt *Router) isHubHost(host string, domains []string) bool {
 	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
 		return true
 	}
@@ -153,31 +156,37 @@ func (rt *Router) isHubHost(host, domain string) bool {
 	if rt.tailscaleIP != nil && host == rt.tailscaleIP.String() {
 		return true
 	}
-	if host == domain || host == domain+".local" {
-		return true
+	for _, d := range domains {
+		if host == d || host == d+".local" {
+			return true
+		}
 	}
 	return false
 }
 
-func extractServiceName(host, domain string) string {
+func extractServiceName(host string, domains []string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	h = strings.TrimSuffix(h, ".")
 
 	if strings.HasSuffix(h, ".local") {
 		sub := strings.TrimSuffix(h, ".local")
-		if sub != "" && sub != domain {
-			return sub
+		for _, d := range domains {
+			if sub == d {
+				return ""
+			}
 		}
-		return ""
+		return sub
 	}
 
-	domainSuffix := "." + strings.ToLower(domain)
-	if strings.HasSuffix(h, domainSuffix) {
-		sub := strings.TrimSuffix(h, domainSuffix)
-		if sub != "" {
-			return sub
+	for _, d := range domains {
+		domainSuffix := "." + strings.ToLower(d)
+		if strings.HasSuffix(h, domainSuffix) {
+			sub := strings.TrimSuffix(h, domainSuffix)
+			if sub != "" {
+				return sub + "." + d
+			}
+			return ""
 		}
-		return ""
 	}
 
 	return h

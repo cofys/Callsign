@@ -39,6 +39,23 @@ func TestIsValidPeerDomain(t *testing.T) {
 	}
 }
 
+func TestPeerHMACProofVerification(t *testing.T) {
+	secret := "shared-homelab-secret"
+	proof := ComputePeerProof(secret, "cs-peer-1", "proj", 53)
+	if !VerifyPeerProof(secret, "cs-peer-1", "proj", 53, proof) {
+		t.Fatalf("expected valid HMAC proof to verify")
+	}
+	if VerifyPeerProof("wrong-secret", "cs-peer-1", "proj", 53, proof) {
+		t.Fatalf("expected wrong secret to fail verification")
+	}
+	if VerifyPeerProof(secret, "cs-peer-1", "other", 53, proof) {
+		t.Fatalf("expected tampered domain to fail verification")
+	}
+	if VerifyPeerProof(secret, "cs-peer-1", "proj", 53, "") {
+		t.Fatalf("expected empty proof to fail verification")
+	}
+}
+
 func TestPeerForZone(t *testing.T) {
 	s := testServer(t, 53)
 	s.setPeers([]Peer{
@@ -104,7 +121,6 @@ func TestPeerZoneForwardEndToEnd(t *testing.T) {
 	s := testServer(t, 53)
 	s.setPeers([]Peer{{IP: stubIP, Domain: "proj", InstanceID: "cs-stub", DNSPort: stubPort}})
 
-	// Zone forwarding: the exact path serveDNS takes for peer zones.
 	peer, ok := s.peerForZone("media.proj.")
 	if !ok {
 		t.Fatal("peerForZone(media.proj.) found no peer")
@@ -113,11 +129,6 @@ func TestPeerZoneForwardEndToEnd(t *testing.T) {
 	q.SetQuestion("media.proj.", dns.TypeA)
 	resp, err := s.exchangePeer(q, peer, s.dnsClient)
 	if err != nil {
-		// Some sandboxes block UDP replies to ephemeral ports ("sendto:
-		// operation not permitted" server-side), making any live DNS
-		// exchange untestable there while the code is fine — the same path
-		// is exercised for real in the two-daemon botnest proof. Detect
-		// that environment with a raw loopback echo and skip only there.
 		if udpLoopbackBroken() {
 			t.Skipf("live UDP loopback blocked by this environment: %v", err)
 		}
@@ -130,20 +141,14 @@ func TestPeerZoneForwardEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected answer: %v", resp.Answer[0])
 	}
 
-	// Local-miss fallback: unknown .local offered to peers; stub NXDOMAINs
-	// .local, so the miss must stay a miss (nil)...
 	if got := s.tryPeersForLocalMiss(mkQuery("other.local.")); got != nil {
 		t.Fatalf("tryPeersForLocalMiss should be nil on peer NXDOMAIN, got rcode %d", got.Rcode)
 	}
-	// ...while a .proj. name asked through the miss path gets the peer answer.
 	if got := s.tryPeersForLocalMiss(mkQuery("media.proj.")); got == nil || len(got.Answer) != 1 {
 		t.Fatalf("tryPeersForLocalMiss(media.proj.) = %v, want the stub answer", got)
 	}
 }
 
-// udpLoopbackBroken reports whether a trivial UDP echo round-trip on
-// 127.0.0.1 fails in this environment (sandbox egress policies can block
-// replies to ephemeral ports while leaving real machines unaffected).
 func udpLoopbackBroken() bool {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {

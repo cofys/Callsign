@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -21,10 +24,12 @@ import (
 	"github.com/cofys/callsign/internal/dashboard"
 	"github.com/cofys/callsign/internal/dnsserver"
 	"github.com/cofys/callsign/internal/hosts"
+	"github.com/cofys/callsign/internal/localtls"
 	"github.com/cofys/callsign/internal/mcp"
 	"github.com/cofys/callsign/internal/mdns"
 	"github.com/cofys/callsign/internal/netutil"
 	"github.com/cofys/callsign/internal/proxy"
+	"github.com/cofys/callsign/internal/service"
 	"github.com/cofys/callsign/internal/tld"
 )
 
@@ -39,6 +44,8 @@ func main() {
 
 	var err error
 	switch subcmd {
+	case "setup":
+		err = runSetup(args)
 	case "serve":
 		err = runServe(args)
 	case "add":
@@ -47,6 +54,10 @@ func main() {
 		err = runRemove(args)
 	case "ls", "list", "status":
 		err = runList(args)
+	case "trust":
+		err = runTrust(args)
+	case "service":
+		err = runService(args)
 	case "doctor":
 		err = runDoctor(args)
 	case "mcp":
@@ -55,7 +66,6 @@ func main() {
 		printUsage()
 		return
 	default:
-		// Convenience: if first arg contains '=', treat as `callsign serve ...`
 		if strings.Contains(subcmd, "=") {
 			err = runServe(os.Args[1:])
 		} else {
@@ -72,37 +82,153 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`Callsign — Zero-Config LAN & Tailscale Naming + AI Agent MCP Daemon
+	fmt.Println(`Callsign — Create Any Custom Local Domain Extension on Your Network (HTTP + Local HTTPS)
 
 Usage:
-  callsign serve [name=target...] [--domain x] [--http-port 80] [--dns-port 53] [--config callsign.yaml] [--no-dns] [--no-hosts] [--allow-agent-mutations] [--agent-token <token>]
-  callsign add <name=target> [--config callsign.yaml]
-  callsign rm <name> [--config callsign.yaml]
+  callsign setup [--domain x] [--config callsign.yaml] [--yes]
+  callsign serve [name=target...] [--domain x[,home,john]] [--http-port 80] [--https-port 443] [--no-https] [--ca-dir <dir>] [--dns-port 53] [--config callsign.yaml] [--no-dns] [--no-hosts] [--allow-lan-mutations] [--admin-token <token>] [--no-peer-discovery] [--peer-secret <secret>] [--allow-agent-mutations] [--agent-token <token>]
+  callsign add <name[.ext]=target> [--config callsign.yaml] [--force]
+  callsign rm <name[.ext]> [--config callsign.yaml]
   callsign ls [--config callsign.yaml] [--json]
+  callsign trust [--ca-dir <dir>] [--uninstall] [--status]
+  callsign service <install|uninstall|status|print> [--domain x] [--config callsign.yaml]
   callsign mcp [--config callsign.yaml] [--allow-agent-mutations] [--agent-token <token>]
-  callsign doctor [--domain x]
+  callsign doctor [--domain x] [--ca-dir <dir>]
 
 Examples:
-  callsign serve plex=32400 ha=8123 ollama=11434 --domain x
+  sudo callsign setup
+  callsign serve plex=32400 ha=8123 api.john=8000 --domain x
   callsign add jellyfin=8096
-  callsign mcp --allow-agent-mutations
+  callsign add blog.devbox=3000
   callsign doctor --domain x`)
+}
+
+// runSetup implements `callsign setup` — one-command guided setup that configures
+// your domain, trusts the Local Root CA, installs the OS background service, and
+// prints the exact phone/Tailscale onboarding links.
+func runSetup(args []string) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	domainFlag := fs.String("domain", "", "Primary custom local domain extension (default: x)")
+	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
+	caDir := fs.String("ca-dir", "", "Directory for Callsign's local Root CA")
+	yes := fs.Bool("yes", false, "Accept defaults without interactive prompts")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	fmt.Println("╭──────────────────────────────────────────────────────────────╮")
+	fmt.Println("│  Callsign One-Command Setup                                  │")
+	fmt.Println("╰──────────────────────────────────────────────────────────────╯")
+
+	reader := bufio.NewReader(os.Stdin)
+	chosenDomain := strings.TrimSpace(*domainFlag)
+	if chosenDomain == "" {
+		if *yes {
+			chosenDomain = config.DefaultDomain
+		} else {
+			fmt.Printf("1. Primary custom extension [default: %s]: ", config.DefaultDomain)
+			line, _ := reader.ReadString('\n')
+			chosenDomain = strings.TrimSpace(line)
+			if chosenDomain == "" {
+				chosenDomain = config.DefaultDomain
+			}
+		}
+	}
+
+	chosenDomain = config.NormalizeDomain(chosenDomain)
+	tldRes := tld.Validate(chosenDomain, false)
+	if tldRes.Tier == tld.TierRed && tldRes.Blocked {
+		return fmt.Errorf("[TLD SAFETY BLOCK] %s: %s", tldRes.Title, tldRes.Message)
+	}
+	if tldRes.Tier == tld.TierYellow {
+		fmt.Printf("   ⚠️  %s: %s\n", tldRes.Title, tldRes.Message)
+	}
+
+	// Save baseline config
+	store := config.NewStore(*configPath)
+	if err := store.Load(); err != nil {
+		return err
+	}
+	store.SetRuntimeFlags(chosenDomain, 0, 0, false, false)
+	if *caDir != "" {
+		store.SetHTTPSFlags(0, false, *caDir)
+	}
+	if err := store.Save(); err != nil {
+		return fmt.Errorf("save %s: %w", store.Path(), err)
+	}
+	fmt.Printf("✓ Saved configuration to %s (extension: .%s)\n", store.Path(), store.Domain())
+
+	// Trust Local Root CA
+	ca, err := localtls.LoadOrCreate(*caDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "⚠️  Could not create Local Root CA: %v\n", err)
+	} else {
+		if target, err := localtls.Trust(ca); err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  Could not install Root CA automatically: %v\n   (Run `sudo callsign trust` later for green-lock HTTPS)\n", err)
+		} else {
+			fmt.Printf("✓ Trusted Local Root CA in %s\n", target)
+		}
+	}
+
+	// Install & start OS background service
+	resolvedUser := ""
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" {
+		resolvedUser = sudoUser
+	} else if cur, err := user.Current(); err == nil {
+		resolvedUser = cur.Username
+	}
+	exe, _ := os.Executable()
+	wd, _ := os.Getwd()
+	spec := service.Spec{
+		BinaryPath: exe,
+		ConfigPath: *configPath,
+		WorkDir:    wd,
+		Domain:     chosenDomain,
+		User:       resolvedUser,
+	}
+	if err := service.Install(spec); err != nil {
+		fmt.Fprintf(os.Stderr, "⚠️  Could not install background service: %v\n   (You can still run `callsign serve --domain %s` manually)\n", err, chosenDomain)
+	} else {
+		fmt.Println("✓ Installed and started Callsign background service.")
+	}
+
+	lanIP, _, err := netutil.PrimaryLANIPv4()
+	ipStr := "127.0.0.1"
+	if err == nil && lanIP != nil {
+		ipStr = lanIP.String()
+	}
+	tsIP, _ := netutil.TailscaleIPv4()
+
+	fmt.Println("\nAll set! Next steps:")
+	fmt.Printf("  • Add your first app  : callsign add plex=32400  (or callsign add api.john=8000)\n")
+	fmt.Printf("  • Open on this device : https://%s.local\n", chosenDomain)
+	fmt.Printf("  • Connect phones      : Open http://%s/setup on your iPhone or Android\n", ipStr)
+	if tsIP != nil {
+		fmt.Printf("  • Tailscale Zero-App  : In Tailscale Admin → DNS → Add custom nameserver %s (Restrict to domain: %s)\n", tsIP.String(), chosenDomain)
+	}
+	return nil
 }
 
 // runServe implements `callsign serve [name=target...] [flags]`.
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	domainFlag := fs.String("domain", "", "Custom local domain suffix (e.g. x, lan, home)")
+	domainFlag := fs.String("domain", "", "Custom local domain suffix or comma-separated list (e.g. x or x,home,john)")
 	httpPortFlag := fs.Int("http-port", 0, "HTTP & WebSocket reverse proxy port (default 80)")
+	httpsPortFlag := fs.Int("https-port", 0, "Local HTTPS (Auto-CA) reverse proxy port (default 443)")
+	noHTTPS := fs.Bool("no-https", false, "Disable built-in local HTTPS (Auto-CA) listener")
+	caDirFlag := fs.String("ca-dir", "", "Directory to store/load Callsign's local Root CA")
 	dnsPortFlag := fs.Int("dns-port", 0, "Authoritative DNS + Forwarder port (default 53)")
 	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
 	noDNS := fs.Bool("no-dns", false, "Disable unicast DNS server on port 53")
 	noHosts := fs.Bool("no-hosts", false, "Disable /etc/hosts synchronization")
+	allowLANMutations := fs.Bool("allow-lan-mutations", false, "Allow non-loopback LAN clients to add/remove services from the web hub without a token")
+	adminToken := fs.String("admin-token", "", "Token required for non-loopback LAN web hub mutations (X-Callsign-Token or Bearer)")
+	noPeerDiscovery := fs.Bool("no-peer-discovery", false, "Disable automatic LAN /24 sibling daemon discovery")
+	peerSecret := fs.String("peer-secret", "", "Shared HMAC secret required to authenticate sibling Callsign daemons")
 	forceTLD := fs.Bool("force", false, "Override Red HSTS-preloaded TLD block")
 	allowMutations := fs.Bool("allow-agent-mutations", false, "Allow AI agents to register or remove services")
 	agentToken := fs.String("agent-token", "", "Bearer token required for mutating agent tool calls over /mcp")
 
-	// Allow flags and positional name=target arguments in any order
 	var pairs []string
 	var flagArgs []string
 	for i := 0; i < len(args); i++ {
@@ -111,8 +237,12 @@ func runServe(args []string) error {
 			flagArgs = append(flagArgs, a)
 			if (a == "--domain" || a == "-domain" ||
 				a == "--http-port" || a == "-http-port" ||
+				a == "--https-port" || a == "-https-port" ||
+				a == "--ca-dir" || a == "-ca-dir" ||
 				a == "--dns-port" || a == "-dns-port" ||
 				a == "--config" || a == "-config" ||
+				a == "--admin-token" || a == "-admin-token" ||
+				a == "--peer-secret" || a == "-peer-secret" ||
 				a == "--agent-token" || a == "-agent-token") && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
@@ -133,17 +263,8 @@ func runServe(args []string) error {
 	}
 
 	store.SetRuntimeFlags(*domainFlag, *httpPortFlag, *dnsPortFlag, *noDNS, *noHosts)
-
-	// Validate the chosen domain suffix against the 3-Tier TLD Safety Classifier
-	tldRes := tld.Validate(store.Domain(), *forceTLD)
-	if tldRes.Tier == tld.TierRed {
-		if tldRes.Blocked {
-			return fmt.Errorf("[TLD SAFETY BLOCK] %s: %s", tldRes.Title, tldRes.Message)
-		}
-		fmt.Fprintf(os.Stderr, "⚠️  [TLD WARNING - FORCED] %s: %s\n", tldRes.Title, tldRes.Message)
-	} else if tldRes.Tier == tld.TierYellow {
-		fmt.Fprintf(os.Stderr, "⚠️  [%s] %s\n", tldRes.Title, tldRes.Message)
-	}
+	store.SetHTTPSFlags(*httpsPortFlag, *noHTTPS, *caDirFlag)
+	store.SetSecurityFlags(*allowLANMutations, *adminToken, *noPeerDiscovery, *peerSecret)
 
 	for _, expr := range pairs {
 		svc, err := config.ParseServicePair(expr)
@@ -151,6 +272,18 @@ func runServe(args []string) error {
 			return err
 		}
 		store.Upsert(svc)
+	}
+
+	for _, dom := range store.Domains() {
+		tldRes := tld.Validate(dom, *forceTLD)
+		if tldRes.Tier == tld.TierRed {
+			if tldRes.Blocked {
+				return fmt.Errorf("[TLD SAFETY BLOCK] %s: %s", tldRes.Title, tldRes.Message)
+			}
+			fmt.Fprintf(os.Stderr, "⚠️  [TLD WARNING - FORCED] %s: %s\n", tldRes.Title, tldRes.Message)
+		} else if tldRes.Tier == tld.TierYellow {
+			fmt.Fprintf(os.Stderr, "⚠️  [%s] %s\n", tldRes.Title, tldRes.Message)
+		}
 	}
 
 	if err := store.Save(); err != nil {
@@ -173,25 +306,29 @@ func runServe(args []string) error {
 
 	hostsMgr := hosts.NewManager()
 
-	// Helper to compute all .local hostnames for mDNS and sync /etc/hosts
 	buildMDNSHostnames := func() []string {
-		domain := store.Domain()
+		primary := store.Domain()
+		domains := store.Domains()
 		svcs := store.List()
-		names := []string{domain + ".local"}
-		svcNames := make([]string, 0, len(svcs))
+		names := make([]string, 0, len(domains)+len(svcs))
+		hostEntries := make([]string, 0, len(domains)+len(svcs))
+
+		for _, d := range domains {
+			names = append(names, d+".local")
+			hostEntries = append(hostEntries, d)
+		}
 		for _, s := range svcs {
-			names = append(names, s.Name+".local")
-			svcNames = append(svcNames, s.Name)
+			names = append(names, s.LocalFQDN())
+			hostEntries = append(hostEntries, s.FQDN(primary))
 		}
 		if !store.NoHosts() {
-			if err := hostsMgr.Sync(lanIP, domain, svcNames); err != nil {
+			if err := hostsMgr.SyncHostnames(lanIP, hostEntries); err != nil {
 				// Non-fatal if run without root privileges
 			}
 		}
 		return names
 	}
 
-	// 1. Start Multi-Alias mDNS Responder on UDP 5353
 	mdnsResponder, mdnsErr := mdns.NewResponder(lanIP, buildMDNSHostnames())
 	if mdnsErr != nil {
 		fmt.Fprintf(os.Stderr, "⚠️  mDNS responder (UDP 5353) unavailable: %v\n", mdnsErr)
@@ -200,7 +337,6 @@ func runServe(args []string) error {
 		defer mdnsResponder.Close()
 	}
 
-	// Register live hot-reload hook whenever services change via API or `callsign add/rm`
 	store.OnChange(func() {
 		names := buildMDNSHostnames()
 		if mdnsResponder != nil {
@@ -208,7 +344,6 @@ func runServe(args []string) error {
 		}
 	})
 
-	// 2. Start Authoritative Local DNS Server + Forwarder on UDP/TCP 53
 	var dnsBound []string
 	var dnsSrv *dnsserver.Server
 	if !store.NoDNS() {
@@ -222,7 +357,6 @@ func runServe(args []string) error {
 		}
 	}
 
-	// 3. Start Dashboard + Streamable HTTP MCP (/mcp) + HTTP/WebSocket Reverse Proxy on TCP 80
 	tsIP, _ := netutil.TailscaleIPv4()
 	mcpSrv := mcp.NewServer(store, lanIP, tsIP, *allowMutations, *agentToken)
 
@@ -233,6 +367,39 @@ func runServe(args []string) error {
 
 	proxyRouter := proxy.NewRouter(store, lanIP, dashHandler)
 	proxyRouter.SetTailscaleIP(tsIP)
+
+	var ca *localtls.CA
+	var httpsServer *http.Server
+	httpsActive := false
+	if !store.NoHTTPS() {
+		loadedCA, caErr := localtls.LoadOrCreate(store.CADir())
+		if caErr != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  Local HTTPS Auto-CA unavailable: %v (continuing in HTTP-only mode)\n", caErr)
+		} else {
+			ca = loadedCA
+			tlsMgr := localtls.NewManager(ca, store, lanIP, tsIP)
+			httpsAddr := fmt.Sprintf("0.0.0.0:%d", store.HTTPSPort())
+			rawHTTPSLn, lnErr := net.Listen("tcp4", httpsAddr)
+			if lnErr != nil {
+				fmt.Fprintf(os.Stderr, "⚠️  HTTPS proxy (%s) not bound: %v (continuing in HTTP-only mode; pass --https-port 8443 or --no-https)\n", httpsAddr, lnErr)
+				dashHandler.SetCA(ca.CertDER(), ca.CertPEM(), false)
+			} else {
+				httpsActive = true
+				dashHandler.SetCA(ca.CertDER(), ca.CertPEM(), true)
+				tlsLn := tls.NewListener(rawHTTPSLn, tlsMgr.TLSConfig())
+				httpsServer = &http.Server{
+					Handler:           proxyRouter,
+					ReadHeaderTimeout: 10 * time.Second,
+				}
+				go func() {
+					if err := httpsServer.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+						fmt.Fprintf(os.Stderr, "⚠️  HTTPS server error: %v\n", err)
+					}
+				}()
+			}
+		}
+	}
+
 	httpAddr := fmt.Sprintf("0.0.0.0:%d", store.HTTPPort())
 	httpLn, err := net.Listen("tcp4", httpAddr)
 	if err != nil {
@@ -244,7 +411,6 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	// 4. Start Local Admin Control Socket (127.0.0.1:43199) for hot-reload via `callsign add` / `callsign rm` / `callsign ls`
 	adminServer := startAdminServer(dashHandler)
 	defer func() {
 		if adminServer != nil {
@@ -252,13 +418,16 @@ func runServe(args []string) error {
 		}
 	}()
 
-	printStartupBanner(store, lanIP, ifaceName, mdnsErr == nil, dnsBound)
+	printStartupBanner(store, lanIP, ifaceName, mdnsErr == nil, dnsBound, httpsActive, ca)
 
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
+		if httpsServer != nil {
+			_ = httpsServer.Shutdown(shutdownCtx)
+		}
 	}()
 
 	if err := httpServer.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -287,24 +456,56 @@ func startAdminServer(dashHandler *dashboard.Handler) *http.Server {
 	return srv
 }
 
-func printStartupBanner(store *config.Store, lanIP net.IP, iface string, mdnsActive bool, dnsBound []string) {
+func printStartupBanner(store *config.Store, lanIP net.IP, iface string, mdnsActive bool, dnsBound []string, httpsActive bool, ca *localtls.CA) {
 	domain := store.Domain()
+	domains := store.Domains()
 	portSuffix := ""
 	if store.HTTPPort() != 80 {
 		portSuffix = fmt.Sprintf(":%d", store.HTTPPort())
+	}
+	httpsPortSuffix := ""
+	if store.HTTPSPort() != 443 {
+		httpsPortSuffix = fmt.Sprintf(":%d", store.HTTPSPort())
+	}
+
+	extLabels := make([]string, 0, len(domains))
+	for _, d := range domains {
+		extLabels = append(extLabels, "*."+d)
+	}
+
+	mutPolicy := "Localhost only (read-only on LAN)"
+	if store.AdminToken() != "" {
+		mutPolicy = "Token-protected on LAN (--admin-token)"
+	} else if store.AllowLANMutations() {
+		mutPolicy = "Open on LAN (--allow-lan-mutations)"
 	}
 
 	fmt.Println("╭──────────────────────────────────────────────────────────────────────────╮")
 	fmt.Printf("│  Callsign daemon online · LAN IP: %-15s (%s)%*s│\n", lanIP.String(), iface, maxInt(0, 20-len(iface)), "")
 	fmt.Println("╰──────────────────────────────────────────────────────────────────────────╯")
 	fmt.Printf("  Dashboard Hub   : http://%s.local%s  |  http://%s%s\n", domain, portSuffix, domain, portSuffix)
+	fmt.Printf("  Phone / Devices : http://%s%s/setup (auto-detects iOS, Android, Windows, Mac)\n", lanIP.String(), portSuffix)
+	fmt.Printf("  Web Mutations   : %s\n", mutPolicy)
+	if httpsActive {
+		fmt.Printf("  Local HTTPS     : TCP %d (Auto-CA active · run `sudo callsign trust` once)\n", store.HTTPSPort())
+	}
+	if ca != nil {
+		fmt.Printf("  Root CA Cert    : %s (http://%s.local%s/setup/ca.crt)\n", ca.CertPath(), domain, portSuffix)
+	}
 	if mdnsActive {
 		fmt.Printf("  mDNS Responder  : UDP 224.0.0.251:5353 (A + immediate AAAA NODATA)\n")
 	}
 	if len(dnsBound) > 0 {
-		fmt.Printf("  Local DNS       : %s (*.%s + DoH Canary NXDOMAIN)\n", strings.Join(dnsBound, ", "), domain)
+		fmt.Printf("  Local DNS       : %s (%s + DoH Canary NXDOMAIN)\n", strings.Join(dnsBound, ", "), strings.Join(extLabels, ", "))
 	}
-	fmt.Printf("  iOS DNS Profile : http://%s.local%s/setup/ios.mobileconfig\n\n", domain, portSuffix)
+	fmt.Println()
+
+	scheme := "http"
+	displayPort := portSuffix
+	if httpsActive {
+		scheme = "https"
+		displayPort = httpsPortSuffix
+	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(tw, "  SERVICE\tINSTANT mDNS (.local)\tCUSTOM DOMAIN\tUPSTREAM TARGET")
@@ -312,13 +513,14 @@ func printStartupBanner(store *config.Store, lanIP net.IP, iface string, mdnsAct
 	for _, s := range store.List() {
 		fmt.Fprintf(
 			tw,
-			"  %s\thttp://%s.local%s\thttp://%s.%s%s\t%s\n",
+			"  %s\t%s://%s%s\t%s://%s%s\t%s\n",
 			s.Name,
-			s.Name,
-			portSuffix,
-			s.Name,
-			domain,
-			portSuffix,
+			scheme,
+			s.LocalFQDN(),
+			displayPort,
+			scheme,
+			s.FQDN(domain),
+			displayPort,
 			s.TargetURL,
 		)
 	}
@@ -333,15 +535,60 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// runAdd implements `callsign add <name=target>`.
+// runTrust implements `callsign trust [--ca-dir <dir>] [--uninstall] [--status]`.
+func runTrust(args []string) error {
+	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
+	caDir := fs.String("ca-dir", "", "Directory containing Callsign's local Root CA")
+	uninstall := fs.Bool("uninstall", false, "Remove Callsign's local Root CA from the OS trust store")
+	statusOnly := fs.Bool("status", false, "Display local Root CA path and SHA-256 fingerprint")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ca, err := localtls.LoadOrCreate(*caDir)
+	if err != nil {
+		return err
+	}
+
+	if *statusOnly {
+		fmt.Printf("Callsign Local Root CA\n")
+		fmt.Printf("  Certificate : %s\n", ca.CertPath())
+		fmt.Printf("  Subject     : %s\n", ca.Certificate().Subject.CommonName)
+		fmt.Printf("  Expires     : %s\n", ca.Certificate().NotAfter.Format(time.RFC3339))
+		fmt.Printf("  SHA-256     : %s\n", ca.FingerprintSHA256())
+		return nil
+	}
+
+	if *uninstall {
+		target, err := localtls.Untrust(ca)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("✓ Removed Callsign Local Root CA from %s.\n", target)
+		return nil
+	}
+
+	target, err := localtls.Trust(ca)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("✓ Installed Callsign Local Root CA into %s.\n", target)
+	fmt.Printf("  Certificate : %s\n", ca.CertPath())
+	fmt.Printf("  SHA-256     : %s\n", ca.FingerprintSHA256())
+	fmt.Println("  Restart your browser if it is already open so https://<app>.<ext> shows a green lock.")
+	return nil
+}
+
+// runAdd implements `callsign add <name[.ext]=target>`.
 func runAdd(args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
+	forceTLD := fs.Bool("force", false, "Override Red HSTS-preloaded TLD block")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: callsign add <name=target>")
+		return errors.New("usage: callsign add <name[.ext]=target>")
 	}
 
 	svc, err := config.ParseServicePair(fs.Arg(0))
@@ -349,7 +596,16 @@ func runAdd(args []string) error {
 		return err
 	}
 
-	// First try hot-reloading the live daemon via the local admin endpoint
+	if svc.Domain != "" {
+		res := tld.Validate(svc.Domain, *forceTLD)
+		if res.Tier == tld.TierRed && res.Blocked {
+			return fmt.Errorf("[TLD SAFETY BLOCK] %s: %s", res.Title, res.Message)
+		}
+		if res.Tier != tld.TierGreen {
+			fmt.Fprintf(os.Stderr, "⚠️  [%s] %s\n", res.Title, res.Message)
+		}
+	}
+
 	payload, _ := json.Marshal(map[string]string{
 		"name":   svc.Name,
 		"target": svc.TargetURL,
@@ -358,12 +614,15 @@ func runAdd(args []string) error {
 	if err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			fmt.Printf("✓ Added and hot-reloaded %s -> %s (http://%s.local)\n", svc.Name, svc.TargetURL, svc.Name)
+			if svc.Domain != "" {
+				fmt.Printf("✓ Added and hot-reloaded %s -> %s (https://%s & https://%s)\n", svc.Name, svc.TargetURL, svc.FQDN(svc.Domain), svc.LocalFQDN())
+			} else {
+				fmt.Printf("✓ Added and hot-reloaded %s -> %s (https://%s)\n", svc.Name, svc.TargetURL, svc.LocalFQDN())
+			}
 			return nil
 		}
 	}
 
-	// Fallback: update callsign.yaml directly on disk
 	store := config.NewStore(*configPath)
 	if err := store.Load(); err != nil {
 		return err
@@ -376,7 +635,7 @@ func runAdd(args []string) error {
 	return nil
 }
 
-// runRemove implements `callsign rm <name>`.
+// runRemove implements `callsign rm <name[.ext]>`.
 func runRemove(args []string) error {
 	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
 	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
@@ -384,7 +643,7 @@ func runRemove(args []string) error {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: callsign rm <name>")
+		return errors.New("usage: callsign rm <name[.ext]>")
 	}
 	name := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 
@@ -411,26 +670,35 @@ func runRemove(args []string) error {
 	return nil
 }
 
-// runList implements `callsign ls`.
+// runList implements `callsign ls [--json]`.
 func runList(args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
 	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
+	asJSON := fs.Bool("json", false, "Output machine-readable JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	// Query running daemon first if active
 	client := &http.Client{Timeout: 800 * time.Millisecond}
 	if resp, err := client.Get("http://" + config.DefaultAdminAddr + "/api/status"); err == nil {
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
+		if *asJSON {
+			fmt.Println(strings.TrimSpace(string(body)))
+			return nil
+		}
 		var data struct {
 			Domain   string                    `json:"domain"`
+			Domains  []string                  `json:"domains"`
 			LanIP    string                    `json:"lanIp"`
 			Services []dashboard.ServiceStatus `json:"services"`
 		}
 		if json.Unmarshal(body, &data) == nil {
-			printServiceStatusTable(data.Domain, data.LanIP, data.Services, true)
+			doms := data.Domains
+			if len(doms) == 0 && data.Domain != "" {
+				doms = []string{data.Domain}
+			}
+			printServiceStatusTable(doms, data.LanIP, data.Services, true)
 			return nil
 		}
 	}
@@ -451,22 +719,38 @@ func runList(args []string) error {
 		rows = append(rows, dashboard.ServiceStatus{
 			Name:      s.Name,
 			Target:    s.TargetURL,
-			LocalURL:  fmt.Sprintf("http://%s.local", s.Name),
-			DomainURL: fmt.Sprintf("http://%s.%s", s.Name, store.Domain()),
+			HostPort:  s.HostPort,
+			LocalURL:  fmt.Sprintf("http://%s", s.LocalFQDN()),
+			DomainURL: fmt.Sprintf("http://%s", s.FQDN(store.Domain())),
 			Online:    probe.Online,
 			LatencyMs: probe.LatencyMs,
 		})
 	}
-	printServiceStatusTable(store.Domain(), ipStr, rows, false)
+	if *asJSON {
+		out, _ := json.MarshalIndent(map[string]any{
+			"running":  false,
+			"domain":   store.Domain(),
+			"domains":  store.Domains(),
+			"lanIp":    ipStr,
+			"services": rows,
+		}, "", "  ")
+		fmt.Println(string(out))
+		return nil
+	}
+	printServiceStatusTable(store.Domains(), ipStr, rows, false)
 	return nil
 }
 
-func printServiceStatusTable(domain, lanIP string, services []dashboard.ServiceStatus, daemonLive bool) {
+func printServiceStatusTable(domains []string, lanIP string, services []dashboard.ServiceStatus, daemonLive bool) {
 	stateLabel := "stopped (reading config)"
 	if daemonLive {
 		stateLabel = "running"
 	}
-	fmt.Printf("Callsign (%s) · LAN IP: %s · Domain: .%s\n\n", stateLabel, lanIP, domain)
+	dotted := make([]string, 0, len(domains))
+	for _, d := range domains {
+		dotted = append(dotted, "."+d)
+	}
+	fmt.Printf("Callsign (%s) · LAN IP: %s · Extensions: %s\n\n", stateLabel, lanIP, strings.Join(dotted, ", "))
 	if len(services) == 0 {
 		fmt.Println("No services configured. Add one with: callsign add plex=32400")
 		return
@@ -480,15 +764,89 @@ func printServiceStatusTable(domain, lanIP string, services []dashboard.ServiceS
 		if s.Online {
 			status = fmt.Sprintf("ONLINE (%dms)", s.LatencyMs)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, s.LocalURL, s.DomainURL, s.Target, status)
+		localURL := s.LocalURL
+		if s.HTTPSLocalURL != "" {
+			localURL = s.HTTPSLocalURL
+		}
+		domainURL := s.DomainURL
+		if s.HTTPSDomainURL != "" {
+			domainURL = s.HTTPSDomainURL
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, localURL, domainURL, s.Target, status)
 	}
 	_ = tw.Flush()
+}
+
+// runService implements `callsign service <install|uninstall|status|print>`.
+func runService(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: callsign service <install|uninstall|status|print> [--domain x] [--config callsign.yaml]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("service", flag.ContinueOnError)
+	domain := fs.String("domain", config.DefaultDomain, "Custom domain suffix or comma-separated list")
+	configPath := fs.String("config", config.DefaultConfigPath, "Path to callsign.yaml")
+	svcUser := fs.String("user", "", "Linux user for systemd service (defaults to SUDO_USER or current user)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	resolvedUser := strings.TrimSpace(*svcUser)
+	if resolvedUser == "" {
+		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" {
+			resolvedUser = sudoUser
+		} else if cur, err := user.Current(); err == nil {
+			resolvedUser = cur.Username
+		}
+	}
+
+	exe, _ := os.Executable()
+	wd, _ := os.Getwd()
+	spec := service.Spec{
+		BinaryPath: exe,
+		ConfigPath: *configPath,
+		WorkDir:    wd,
+		Domain:     *domain,
+		User:       resolvedUser,
+	}
+
+	switch action {
+	case "install":
+		if err := service.Install(spec); err != nil {
+			return err
+		}
+		fmt.Println("✓ Callsign background service installed and started.")
+		return nil
+	case "uninstall", "remove":
+		if err := service.Uninstall(); err != nil {
+			return err
+		}
+		fmt.Println("✓ Callsign background service stopped and removed.")
+		return nil
+	case "status":
+		st, err := service.Status()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Callsign service status: %s\n", st)
+		return nil
+	case "print":
+		path, content, err := service.RenderForOS(spec)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("# Target: %s\n%s", path, content)
+		return nil
+	default:
+		return fmt.Errorf("unknown service action %q (expected install, uninstall, status, or print)", action)
+	}
 }
 
 // runDoctor implements `callsign doctor`.
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	domain := fs.String("domain", "x", "Domain suffix to validate")
+	caDir := fs.String("ca-dir", "", "Directory containing Callsign's local Root CA")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -496,7 +854,6 @@ func runDoctor(args []string) error {
 	fmt.Println("Callsign network diagnostics")
 	fmt.Println("────────────────────────────")
 
-	// 1. Primary LAN IPv4
 	ip, iface, err := netutil.PrimaryLANIPv4()
 	if err != nil {
 		fmt.Printf("[FAIL] Primary LAN IPv4 : %v\n", err)
@@ -504,14 +861,12 @@ func runDoctor(args []string) error {
 		fmt.Printf("[PASS] Primary LAN IPv4 : %s (interface %s)\n", ip.String(), iface)
 	}
 
-	// 2. Container / WSL2 Isolation Check
 	if isolated, reason := netutil.ContainerNotice(); isolated {
 		fmt.Printf("[WARN] Network Isolation: %s\n", reason)
 	} else {
 		fmt.Println("[PASS] Network Mode     : Host L2 multicast reachable")
 	}
 
-	// 3. Multicast Interfaces
 	ifaces, err := netutil.MulticastInterfaces()
 	if err != nil || len(ifaces) == 0 {
 		fmt.Println("[WARN] mDNS Interfaces  : No active non-loopback multicast interfaces found")
@@ -523,11 +878,16 @@ func runDoctor(args []string) error {
 		fmt.Printf("[PASS] mDNS Interfaces  : %s\n", strings.Join(names, ", "))
 	}
 
-	// 4. Port checks (80, 53)
 	if err := netutil.CheckPortAvailable("tcp4", "0.0.0.0:80"); err != nil {
 		fmt.Printf("[WARN] TCP Port 80      : %v (use sudo or setcap cap_net_bind_service=+ep)\n", err)
 	} else {
 		fmt.Println("[PASS] TCP Port 80      : Available for HTTP/WebSocket Reverse Proxy")
+	}
+
+	if err := netutil.CheckPortAvailable("tcp4", "0.0.0.0:443"); err != nil {
+		fmt.Printf("[WARN] TCP Port 443     : %v (use sudo, setcap, or --https-port 8443)\n", err)
+	} else {
+		fmt.Println("[PASS] TCP Port 443     : Available for Local HTTPS (Auto-CA)")
 	}
 
 	bindDNSAddr := "0.0.0.0:53"
@@ -540,14 +900,18 @@ func runDoctor(args []string) error {
 		fmt.Printf("[PASS] UDP Port 53      : Available on %s\n", bindDNSAddr)
 	}
 
-	// 5. Tailscale CGNAT Overlay Check
+	if ca, err := localtls.Load(*caDir); err == nil {
+		fmt.Printf("[PASS] Local Root CA    : %s (expires %s)\n", ca.CertPath(), ca.Certificate().NotAfter.Format("2006-01-02"))
+	} else {
+		fmt.Println("[INFO] Local Root CA    : Not generated yet (created automatically on first `callsign serve` or `callsign trust`)")
+	}
+
 	if tsIP, tsIface := netutil.TailscaleIPv4(); tsIP != nil {
 		fmt.Printf("[PASS] Tailscale Mesh   : %s (interface %s — Split-Horizon DNS ready)\n", tsIP.String(), tsIface)
 	} else {
 		fmt.Println("[INFO] Tailscale Mesh   : Not detected (optional — install Tailscale for global *.x access)")
 	}
 
-	// 6. TLD Safety Check
 	res := tld.Validate(*domain, false)
 	fmt.Printf("[%s] Domain .%-8s : %s — %s\n", res.Tier, res.Domain, res.Title, res.Message)
 
